@@ -108,6 +108,58 @@ impl<const N: usize, const M: usize> Memory<N, M> {
         key.hash(&mut hasher);
         (hasher.finish() as usize) % TABLE_SHARDS
     }
+
+    /// Put the reserved buffers back into their slots and free those slots.
+    ///
+    /// A failed write must leave capacity as it found it. The caller can then
+    /// retry with the same publish id.
+    fn restore_capacity(
+        &self,
+        slots: Vec<usize>,
+        chunks: Vec<[u8; M]>,
+    ) -> Result<(), BackendError> {
+        let mut free = self
+            .free_slots
+            .lock()
+            .map_err(|_| BackendError::PoisonedLock {
+                lock: "memory free slots",
+            })?;
+        for (i, &slot_idx) in slots.iter().enumerate() {
+            if i < chunks.len() {
+                let mut guard =
+                    self.storage[slot_idx]
+                        .lock()
+                        .map_err(|_| BackendError::PoisonedLock {
+                            lock: "memory storage slot",
+                        })?;
+                *guard = Some(chunks[i]);
+            }
+            free.push_back(slot_idx);
+        }
+        Ok(())
+    }
+}
+
+/// The reader carried bytes past the `size` the write declared.
+///
+/// The declared length is authoritative. A body that runs past it cannot be
+/// stored: a key would then name a truncated object. Read one extra byte only,
+/// so no more data than that is consumed. Report the fault through
+/// [`BackendError::Other`], which the S3 layer maps to an internal error. The
+/// message names the declared size, the one honest number in hand.
+fn overlong_body(size: u64) -> BackendError {
+    tracing::error!(
+        declared_bytes = size,
+        error.type = "write_body_overlong",
+        "backend write fault: the body is longer than the declared size"
+    );
+
+    BackendError::Other(
+        std::io::Error::other(format!(
+            "write body is longer than the declared {size} bytes"
+        ))
+        .into(),
+    )
 }
 
 #[async_trait::async_trait]
@@ -193,7 +245,7 @@ impl<const N: usize, const M: usize> Backend for Memory<N, M> {
         {
             let reminder_len = object.len % M;
             let last_idx = object.chunks.len().saturating_sub(1);
-            let mut failure: Option<std::io::Error> = None;
+            let mut failure: Option<BackendError> = None;
             for idx in 0..object.chunks.len() {
                 let is_last = idx == last_idx;
 
@@ -205,34 +257,29 @@ impl<const N: usize, const M: usize> Backend for Memory<N, M> {
                 .await;
 
                 if let Err(e) = res {
-                    failure = Some(e);
+                    failure = Some(BackendError::Other(e.into()));
                     break;
                 }
             }
 
-            if let Some(e) = failure {
-                // Hand capacity back to the original slots.
+            if failure.is_none() {
+                // The declared bytes are in. One more byte tells a body that
+                // ended at `size` from one that ran past it. A byte here means
+                // the trailing bytes would be dropped with no error. Fail now,
+                // before the object is published and a key is returned.
+                let mut trailing = [0u8; 1];
+                match reader.read(&mut trailing).await {
+                    Ok(0) => {}
+                    Ok(_) => failure = Some(overlong_body(size)),
+                    Err(e) => failure = Some(BackendError::Other(e.into())),
+                }
+            }
+
+            if let Some(err) = failure {
                 let slots = std::mem::take(&mut object.slots);
                 let chunks = std::mem::take(&mut object.chunks);
-                let mut free = self
-                    .free_slots
-                    .lock()
-                    .map_err(|_| BackendError::PoisonedLock {
-                        lock: "memory free slots",
-                    })?;
-                for (i, &slot_idx) in slots.iter().enumerate() {
-                    if i < chunks.len() {
-                        let mut guard = self.storage[slot_idx].lock().map_err(|_| {
-                            BackendError::PoisonedLock {
-                                lock: "memory storage slot",
-                            }
-                        })?;
-                        *guard = Some(chunks[i]);
-                    }
-                    free.push_back(slot_idx);
-                }
-
-                return Err(BackendError::Other(e.into()));
+                self.restore_capacity(slots, chunks)?;
+                return Err(err);
             }
         }
 
@@ -456,6 +503,47 @@ mod tests {
                 return Err(anyhow!("should reject input larger than free capacity"));
             }
         }
+        Ok(())
+    }
+
+    /// An over-long body fails the write. The write returns no key and frees
+    /// its capacity. A body of the declared size still succeeds.
+    #[tokio::test]
+    async fn an_overlong_body_is_rejected_and_an_exact_body_is_stored() -> anyhow::Result<()> {
+        let backend = Memory::<1, 4>::default();
+        let declared = 3u64;
+        let id = publish_id();
+
+        let result = backend
+            .write(id.clone(), declared, Box::pin(Cursor::new([1u8, 2, 3, 4])))
+            .await;
+        match result {
+            Err(BackendError::Other(source)) => {
+                assert!(
+                    source
+                        .to_string()
+                        .contains("longer than the declared 3 bytes"),
+                    "unexpected error: {source}"
+                );
+            }
+            other => return Err(anyhow!("expected an over-long fault, got {other:?}")),
+        }
+
+        // The failed write publishes nothing under the caller's identifier.
+        assert!(matches!(
+            backend.read(id, 0, None).await?,
+            ReadOutcome::Missing
+        ));
+
+        // The failed write frees its slot. A retry of the same size can store.
+        let exact = [1u8, 2, 3];
+        let key = backend
+            .write(publish_id(), declared, Box::pin(Cursor::new(exact)))
+            .await?;
+        let mut reader = present(backend.read(key, 0, None).await?)?;
+        let mut out = Vec::new();
+        let _ = reader.read_to_end(&mut out).await?;
+        assert_eq!(out[..], exact);
         Ok(())
     }
 
