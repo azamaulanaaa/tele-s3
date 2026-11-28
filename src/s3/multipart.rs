@@ -23,7 +23,7 @@ use super::helpers::{
     ExpectedChecksums, StreamingBlobExt, build_put_condition, chrono_to_timestamp,
     metadata_to_json, tagging_header_to_json, verify_checksums,
 };
-use super::objects::{checked_content_length, read_outcome_to_reader};
+use super::objects::{checked_content_length, read_outcome_to_reader, response_size};
 use super::repo::{MultipartCompletion, MultipartUploadStateUpdate, ObjectWrite};
 use super::types::{Metadata, MetadataItem, MultipartUploadPart};
 use crate::backend::{
@@ -519,7 +519,9 @@ impl<B: Backend> TeleS3<B> {
             })
             .map(|(num, p)| Part {
                 part_number: Some(num),
-                size: Some(p.metadata_items.iter().map(|i| i.size).sum::<u64>() as i64),
+                size: Some(response_size(
+                    p.metadata_items.iter().map(|i| i.size).sum::<u64>(),
+                )),
                 e_tag: Some(ETag::Strong(p.hash)),
                 ..Default::default()
             })

@@ -70,6 +70,24 @@ pub(super) fn checked_content_length(content_length: Option<i64>) -> S3Result<u6
     u64::try_from(len).map_err(|_| S3Error::new(S3ErrorCode::InvalidArgument))
 }
 
+/// Convert a size into the `i64` field that S3 responses carry.
+///
+/// Object sizes fit in `u32`. The repository rejects larger writes before the
+/// response is built. Clamp to `i64::MAX` if a stored row breaks that rule.
+/// The response then reports a positive, oversized value instead of a wrapped
+/// negative one.
+pub(super) fn response_size(size: u64) -> i64 {
+    i64::try_from(size).unwrap_or(i64::MAX)
+}
+
+/// Convert a page item count into the `i32` field that S3 responses carry.
+///
+/// The listing limit never exceeds [`MAX_KEYS_CEILING`]. The count fits in
+/// `i32`. Clamp to `i32::MAX` if a future limit breaks that rule.
+fn response_count(count: usize) -> i32 {
+    i32::try_from(count).unwrap_or(i32::MAX)
+}
+
 /// The listing-row fields the rollup reads: key, size and last-modified.
 ///
 /// `ObjectListRow` lives in the repository module. Callers map their rows into this tuple rather than naming the DTO.
@@ -397,7 +415,7 @@ impl<B: Backend> TeleS3<B> {
 
         let res = S3Response::new(PutObjectOutput {
             e_tag: etag.map(ETag::Strong),
-            size: Some(size as i64),
+            size: Some(response_size(size)),
             checksum_crc32: stored_checksums.crc32,
             checksum_crc32c: stored_checksums.crc32c,
             checksum_sha1: stored_checksums.sha1,
@@ -693,7 +711,7 @@ impl<B: Backend> TeleS3<B> {
         let res = S3Response::new(GetObjectOutput {
             accept_ranges: Some("bytes".to_string()),
             content_type: model.content_type,
-            content_length: Some(content_length as i64),
+            content_length: Some(response_size(content_length)),
             content_range,
             last_modified: Some(chrono_to_timestamp(model.last_modified)),
             e_tag: model.etag.map(ETag::Strong),
@@ -1023,7 +1041,7 @@ impl<B: Backend> TeleS3<B> {
             common_prefixes: Some(common_prefixes),
             is_truncated: Some(is_truncated),
             next_continuation_token: next_marker,
-            key_count: Some(models.len() as i32),
+            key_count: Some(response_count(models.len())),
             max_keys: Some(max_keys),
             name: Some(req.input.bucket),
             prefix: req.input.prefix,
@@ -2810,5 +2828,17 @@ mod tests {
 
         let (_, _, next) = rollup_list_page(rows(&["a", "b"]), "", None, false);
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn oversized_size_clamps_to_max_i64() {
+        assert_eq!(response_size(u64::MAX), i64::MAX);
+        assert_eq!(response_size(u64::from(u32::MAX)), i64::from(u32::MAX));
+    }
+
+    #[test]
+    fn oversized_count_clamps_to_max_i32() {
+        assert_eq!(response_count(usize::MAX), i32::MAX);
+        assert_eq!(response_count(1001), 1001);
     }
 }

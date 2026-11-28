@@ -94,6 +94,15 @@ pub(super) fn stored_size(size: i64) -> S3Result<u32> {
     })
 }
 
+/// Convert a prefix length into the `u32` that the SQL substring call uses.
+///
+/// A client prefix stays far below `u32::MAX` characters. Clamp longer
+/// prefixes to `u32::MAX`. The query then takes the whole key instead of
+/// wrapping the start position to a small value.
+pub(super) fn query_prefix_len(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
 impl From<entity::bucket::Model> for crate::storage::BucketRow {
     fn from(model: entity::bucket::Model) -> Self {
         Self {
@@ -164,6 +173,7 @@ mod tests {
     use sea_orm::{DbBackend, Schema, sea_query::PostgresQueryBuilder};
 
     use super::entity;
+    use super::query_prefix_len;
 
     /// Render the `CREATE TABLE` statement that schema sync sends to
     /// PostgreSQL.
@@ -179,6 +189,12 @@ mod tests {
 
     fn assert_has(sql: &str, needle: &str) {
         assert!(sql.contains(needle), "missing {needle:?} in:\n{sql}");
+    }
+
+    #[test]
+    fn oversized_prefix_length_clamps_to_max_u32() {
+        assert_eq!(query_prefix_len(usize::MAX), u32::MAX);
+        assert_eq!(query_prefix_len(7), 7);
     }
 
     #[test]
