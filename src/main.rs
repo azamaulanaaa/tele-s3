@@ -13,6 +13,7 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig};
 use opentelemetry_sdk::{
     Resource,
+    error::OTelSdkResult,
     metrics::{PeriodicReader, SdkMeterProvider},
     trace::{Sampler, SdkTracer, SdkTracerProvider},
 };
@@ -331,18 +332,50 @@ fn init_tracing(config: &config::Config) -> Telemetry {
     }
 }
 
+/// A telemetry pipeline that drains queued data and stops its workers.
+trait Pipeline {
+    /// Send queued data to the collector.
+    fn force_flush(&self) -> OTelSdkResult;
+
+    /// Stop the workers that export data.
+    fn shutdown(&self) -> OTelSdkResult;
+}
+
+impl Pipeline for SdkTracerProvider {
+    fn force_flush(&self) -> OTelSdkResult {
+        SdkTracerProvider::force_flush(self)
+    }
+
+    fn shutdown(&self) -> OTelSdkResult {
+        SdkTracerProvider::shutdown(self)
+    }
+}
+
+impl Pipeline for SdkMeterProvider {
+    fn force_flush(&self) -> OTelSdkResult {
+        SdkMeterProvider::force_flush(self)
+    }
+
+    fn shutdown(&self) -> OTelSdkResult {
+        SdkMeterProvider::shutdown(self)
+    }
+}
+
 /// The telemetry pipelines this process owns.
 ///
 /// Either half is absent when telemetry is off. That is the default. An
 /// absent provider is not a stub. Nothing was constructed for it. Nothing
 /// runs in the background. Nothing is flushed on exit.
+///
+/// The type parameters let tests pass stub pipelines. The binary uses the
+/// default SDK providers.
 #[derive(Default)]
-struct Telemetry {
-    traces: Option<SdkTracerProvider>,
-    metrics: Option<SdkMeterProvider>,
+struct Telemetry<T = SdkTracerProvider, M = SdkMeterProvider> {
+    traces: Option<T>,
+    metrics: Option<M>,
 }
 
-impl Telemetry {
+impl<T: Pipeline, M: Pipeline> Telemetry<T, M> {
     /// Whether spans are leaving this process.
     fn trace_export(&self) -> bool {
         self.traces.is_some()
@@ -358,26 +391,39 @@ impl Telemetry {
     /// Both halves are attempted even if the first fails. Draining the queue
     /// saves the data. Stopping the thread lets the process exit. It does not
     /// wait on a socket that never answers.
+    ///
+    /// Each failed call produces its own warning. A failed flush cannot hide
+    /// a failed shutdown.
     fn flush(&self) {
-        if let Some(traces) = &self.traces
-            && let Err(err) = traces.force_flush().and(traces.shutdown())
-        {
-            tracing::warn!(
-                error.type = TELEMETRY_EXPORT_ERROR_TYPE,
-                error.message = %err,
-                "could not flush traces on shutdown"
+        if let Some(traces) = &self.traces {
+            report_export_error(traces.force_flush(), "could not flush traces on shutdown");
+            report_export_error(
+                traces.shutdown(),
+                "could not stop the trace pipeline on shutdown",
             );
         }
 
-        if let Some(metrics) = &self.metrics
-            && let Err(err) = metrics.force_flush().and(metrics.shutdown())
-        {
-            tracing::warn!(
-                error.type = TELEMETRY_EXPORT_ERROR_TYPE,
-                error.message = %err,
-                "could not flush metrics on shutdown"
+        if let Some(metrics) = &self.metrics {
+            report_export_error(metrics.force_flush(), "could not flush metrics on shutdown");
+            report_export_error(
+                metrics.shutdown(),
+                "could not stop the metric pipeline on shutdown",
             );
         }
+    }
+}
+
+/// Log one export error.
+///
+/// The caller supplies the message for the operation that failed. Each call
+/// gets its own warning, so the code reports both errors when both fail.
+fn report_export_error(result: OTelSdkResult, message: &str) {
+    if let Err(err) = result {
+        tracing::warn!(
+            error.type = TELEMETRY_EXPORT_ERROR_TYPE,
+            error.message = %err,
+            "{message}"
+        );
     }
 }
 
@@ -799,7 +845,7 @@ mod tests {
         config.otlp_endpoint = Some("   \n".to_string());
         assert_eq!(TraceExport::from_config(&config), None);
 
-        let telemetry = Telemetry::default();
+        let telemetry: Telemetry = Telemetry::default();
         assert!(!telemetry.trace_export());
         assert!(!telemetry.metrics_export());
         telemetry.flush();
@@ -863,6 +909,83 @@ mod tests {
             metrics: settings.build_meter_pipeline(),
         }
         .flush();
+    }
+
+    /// A failed flush does not skip shutdown.
+    ///
+    /// The stub fails both calls. The code logs both errors. The test checks
+    /// the shutdown count and the warnings.
+    #[test]
+    fn a_failed_flush_still_stops_the_pipeline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use opentelemetry_sdk::error::OTelSdkError;
+
+        struct FailingPipeline {
+            shutdown_calls: Arc<AtomicUsize>,
+        }
+
+        impl Pipeline for FailingPipeline {
+            fn force_flush(&self) -> OTelSdkResult {
+                Err(OTelSdkError::InternalFailure("flush refused".to_string()))
+            }
+
+            fn shutdown(&self) -> OTelSdkResult {
+                self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+                Err(OTelSdkError::InternalFailure(
+                    "shutdown refused".to_string(),
+                ))
+            }
+        }
+
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("the log mutex is alive")
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let pipeline = FailingPipeline {
+            shutdown_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let calls = Arc::clone(&pipeline.shutdown_calls);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = Arc::clone(&log);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogWriter(Arc::clone(&writer)))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            Telemetry {
+                traces: Some(pipeline),
+                metrics: None::<FailingPipeline>,
+            }
+            .flush();
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let output = String::from_utf8(log.lock().expect("the log mutex is alive").clone())
+            .expect("the log is UTF-8");
+        assert!(
+            output.contains("could not flush traces on shutdown"),
+            "{output}"
+        );
+        assert!(output.contains("flush refused"), "{output}");
+        assert!(
+            output.contains("could not stop the trace pipeline on shutdown"),
+            "{output}"
+        );
+        assert!(output.contains("shutdown refused"), "{output}");
     }
 
     /// The resource tells a collector which service a trace belongs to. The
