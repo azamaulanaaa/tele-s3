@@ -59,7 +59,7 @@ pub(crate) struct Repository {
 impl Repository {
     /// Open the repository and sync the SQL schema.
     #[instrument(skip(db), level = "debug")]
-    pub(crate) async fn init(db: DatabaseConnection) -> anyhow::Result<Self> {
+    pub(crate) async fn init(db: DatabaseConnection) -> Result<Self, crate::storage::StoreError> {
         Self::sync_table(&db).await?;
 
         Ok(Self { db })

@@ -18,7 +18,9 @@ pub(crate) struct Repository {
 
 impl Repository {
     #[instrument(skip(store), level = "debug")]
-    pub(crate) async fn init(store: crate::storage::Store) -> anyhow::Result<Self> {
+    pub(crate) async fn init(
+        store: crate::storage::Store,
+    ) -> Result<Self, crate::storage::StoreError> {
         Ok(Self { store })
     }
 

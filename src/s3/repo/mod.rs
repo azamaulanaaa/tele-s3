@@ -120,7 +120,9 @@ pub(crate) enum Repository {
 impl Repository {
     /// Open the repository and create the schema it needs.
     #[instrument(skip(store), level = "debug")]
-    pub(crate) async fn init(store: crate::storage::MetadataStore) -> anyhow::Result<Self> {
+    pub(crate) async fn init(
+        store: crate::storage::MetadataStore,
+    ) -> Result<Self, crate::storage::StoreError> {
         match store {
             crate::storage::MetadataStore::Redb(store) => {
                 Ok(Self::Redb(redb::Repository::init(store).await?))

@@ -23,7 +23,7 @@ use s3s::{
 use tracing::instrument;
 
 use crate::backend::{Backend, BackendError, ReclaimOutcome};
-use crate::storage::MetadataStore;
+use crate::storage::{MetadataStore, StoreError};
 
 mod buckets;
 // Visible crate-wide so the admin endpoints can assert their reserved path
@@ -94,10 +94,10 @@ impl<B: Backend> TeleS3<B> {
     ///
     /// # Errors
     ///
-    /// Returns an error when the metadata repository does not initialize.
-    /// The error is fatal. The service is not created.
+    /// Returns an error when the repository cannot open the store or cannot
+    /// create its schema. The error is fatal. The service is not created.
     #[instrument(skip(backend, store), level = "debug", err)]
-    pub async fn init(backend: B, store: MetadataStore) -> anyhow::Result<Self> {
+    pub async fn init(backend: B, store: MetadataStore) -> Result<Self, StoreError> {
         let repo = repo::Repository::init(store).await?;
 
         Ok(Self { backend, repo })

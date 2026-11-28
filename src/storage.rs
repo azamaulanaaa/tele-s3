@@ -233,23 +233,78 @@ pub(crate) struct ChannelStateRow {
     pub pts: i32,
 }
 
-/// Error from the redb store.
+/// Error from the metadata store.
+///
+/// The public constructors in this module and [`crate::s3::TeleS3::init`]
+/// return this type. Match on its variants to handle a failed open.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum StoreError {
+#[non_exhaustive]
+pub enum StoreError {
+    /// redb cannot open or read the database.
     #[error("database: {0}")]
     Database(#[from] redb::DatabaseError),
+    /// redb cannot start a transaction.
     #[error("transaction: {0}")]
     Transaction(#[from] redb::TransactionError),
+    /// redb cannot open a table.
     #[error("table: {0}")]
     Table(#[from] redb::TableError),
+    /// redb cannot access storage.
     #[error("storage: {0}")]
     Storage(#[from] redb::StorageError),
+    /// redb cannot commit a transaction.
     #[error("commit: {0}")]
     Commit(#[from] redb::CommitError),
+    /// The code cannot convert a row to or from JSON.
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// A blocking task failed before it returned a result.
     #[error("blocking task: {0}")]
     Join(#[from] tokio::task::JoinError),
+    /// A SQL operation failed.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[error("SQL: {0}")]
+    Sql(#[from] DbErr),
+    /// redb cannot open the file at `path`.
+    #[error("cannot open redb database at {path}: {source}")]
+    OpenRedb {
+        /// Path that redb cannot open.
+        path: String,
+        /// Cause reported by redb.
+        #[source]
+        source: redb::DatabaseError,
+    },
+    /// SQLite cannot open the file at `path`.
+    #[cfg(feature = "sqlite")]
+    #[error("cannot open SQLite database at {path}: {source}")]
+    OpenSqlite {
+        /// Path that SQLite cannot open.
+        path: String,
+        /// Cause reported by SeaORM.
+        #[source]
+        source: DbErr,
+    },
+    /// PostgreSQL rejected the connection.
+    ///
+    /// The URL stays out of the message. It can hold a password.
+    #[cfg(feature = "postgres")]
+    #[error("cannot open PostgreSQL database: {source}")]
+    OpenPostgres {
+        /// Cause reported by SeaORM.
+        #[source]
+        source: DbErr,
+    },
+    /// The build omits the requested backend.
+    #[error(
+        "database backend \"{backend}\" is not available: this build has no \"{backend}\" feature"
+    )]
+    BackendUnavailable {
+        /// Name of the backend that this build does not include.
+        backend: &'static str,
+    },
+    /// A SQL connection was requested for the redb backend.
+    #[error("the redb backend does not open a SQL connection")]
+    NotSql,
 }
 
 /// A failure point that tests can trigger.
@@ -421,7 +476,12 @@ impl MetadataStore {
     ///
     /// A redb or SQLite value is a filesystem path. The code creates the file
     /// when it does not exist. A PostgreSQL value is a connection URL.
-    pub async fn open(backend: DatabaseBackend, url: impl AsRef<str>) -> anyhow::Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the build omits the backend, when `url` is
+    /// invalid, or when the store cannot open the database.
+    pub async fn open(backend: DatabaseBackend, url: impl AsRef<str>) -> Result<Self, StoreError> {
         let url = url.as_ref();
         match backend {
             DatabaseBackend::Redb => Ok(Self::Redb(Store::open(url)?)),
@@ -433,7 +493,11 @@ impl MetadataStore {
 
     /// Open an isolated in-memory redb database. Every call returns its own
     /// database.
-    pub fn in_memory() -> anyhow::Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when redb cannot create the database or its tables.
+    pub fn in_memory() -> Result<Self, StoreError> {
         Ok(Self::Redb(Store::in_memory()?))
     }
 
@@ -448,48 +512,47 @@ impl MetadataStore {
     }
 
     /// Open a SQL backend at `url`.
-    async fn open_sql(backend: DatabaseBackend, url: &str) -> anyhow::Result<Self> {
+    async fn open_sql(backend: DatabaseBackend, url: &str) -> Result<Self, StoreError> {
         match backend {
             DatabaseBackend::Sqlite => Self::open_sqlite(url).await,
             DatabaseBackend::Postgres => Self::open_postgres(url).await,
-            DatabaseBackend::Redb => {
-                anyhow::bail!("the redb backend does not open a SQL connection")
-            }
+            DatabaseBackend::Redb => Err(StoreError::NotSql),
         }
     }
 
     #[cfg(feature = "sqlite")]
-    async fn open_sqlite(path: &str) -> anyhow::Result<Self> {
+    async fn open_sqlite(path: &str) -> Result<Self, StoreError> {
         let url = format!("sqlite://{path}?mode=rwc");
         let db = SeaOrmDatabase::connect(sqlite_connect_options(url))
             .await
-            .map_err(|err| anyhow::anyhow!("open SQLite database {path:?}: {err}"))?;
+            .map_err(|source| StoreError::OpenSqlite {
+                path: path.to_string(),
+                source,
+            })?;
 
         Ok(Self::Sql(Arc::new(db)))
     }
 
     #[cfg(not(feature = "sqlite"))]
-    async fn open_sqlite(_path: &str) -> anyhow::Result<Self> {
-        anyhow::bail!(
-            "database backend \"sqlite\" is not available: this build has no \"sqlite\" feature"
-        )
+    async fn open_sqlite(_path: &str) -> Result<Self, StoreError> {
+        Err(StoreError::BackendUnavailable { backend: "sqlite" })
     }
 
     #[cfg(feature = "postgres")]
-    async fn open_postgres(url: &str) -> anyhow::Result<Self> {
+    async fn open_postgres(url: &str) -> Result<Self, StoreError> {
         // Do not put the URL in the error: it can hold a password.
         let db = SeaOrmDatabase::connect(sql_connect_options(url.to_string()))
             .await
-            .map_err(|err| anyhow::anyhow!("open PostgreSQL database: {err}"))?;
+            .map_err(|source| StoreError::OpenPostgres { source })?;
 
         Ok(Self::Sql(Arc::new(db)))
     }
 
     #[cfg(not(feature = "postgres"))]
-    async fn open_postgres(_url: &str) -> anyhow::Result<Self> {
-        anyhow::bail!(
-            "database backend \"postgres\" is not available: this build has no \"postgres\" feature"
-        )
+    async fn open_postgres(_url: &str) -> Result<Self, StoreError> {
+        Err(StoreError::BackendUnavailable {
+            backend: "postgres",
+        })
     }
 }
 
@@ -509,8 +572,17 @@ impl Store {
     ///
     /// A SQLite file at the same path is a different store. The redb backend
     /// does not open or import it.
-    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        let db = Database::create(path)?;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when redb cannot create the file at `path` or cannot
+    /// create the tables.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let db = Database::create(path).map_err(|source| StoreError::OpenRedb {
+            path: path.display().to_string(),
+            source,
+        })?;
         let store = Self {
             db: Arc::new(db),
             #[cfg(test)]
@@ -524,7 +596,11 @@ impl Store {
 
     /// Open an isolated in-memory database. Every call returns its own
     /// database.
-    pub fn in_memory() -> anyhow::Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when redb cannot create the database or its tables.
+    pub fn in_memory() -> Result<Self, StoreError> {
         let backend = redb::backends::InMemoryBackend::new();
         let db = Database::builder().create_with_backend(backend)?;
         let store = Self {
