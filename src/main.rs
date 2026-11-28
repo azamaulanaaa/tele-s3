@@ -29,7 +29,7 @@ use tele_s3::{
     },
     backend::{Grammers, GrammersConfig},
     s3::TeleS3,
-    storage::Store,
+    storage::MetadataStore,
 };
 
 mod config;
@@ -495,7 +495,7 @@ async fn main() -> anyhow::Result<()> {
         warning.emit();
     }
 
-    let store = Store::open(&config.database_path)?;
+    let store = MetadataStore::open(config.database_backend, &config.database_path).await?;
 
     // Sanitized once, here, so the backend and the admin endpoints share the
     // limits actually in force.
@@ -674,6 +674,7 @@ mod tests {
             bot_token: "12345:bot-token".to_string(),
             username: "tele_s3_channel".to_string(),
             database_path: "storage.redb".to_string(),
+            database_backend: tele_s3::storage::DatabaseBackend::Redb,
             listen_port: 8000,
             auth_access_key: "access-key".to_string(),
             auth_secret_key: "secret-key".to_string(),

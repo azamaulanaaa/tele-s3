@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use tele_s3::backend::GrammersLimits;
+use tele_s3::storage::DatabaseBackend;
 
 /// The error type for environment overrides that cannot be used.
 const UNPARSABLE_ENV_ERROR_TYPE: &str = "unparsable_env_override";
@@ -94,6 +95,13 @@ static DATABASE_PATH: SettingSpec = SettingSpec {
     cli_flag: "database-path",
     env_var: "TELE_S3_DATABASE_PATH",
     required: true,
+    secret: false,
+};
+static DATABASE_BACKEND: SettingSpec = SettingSpec {
+    name: "database_backend",
+    cli_flag: "database-backend",
+    env_var: "TELE_S3_DATABASE_BACKEND",
+    required: false,
     secret: false,
 };
 static LISTEN_PORT: SettingSpec = SettingSpec {
@@ -182,6 +190,7 @@ static SETTINGS: &[&SettingSpec] = &[
     &BOT_TOKEN,
     &USERNAME,
     &DATABASE_PATH,
+    &DATABASE_BACKEND,
     &LISTEN_PORT,
     &AUTH_ACCESS_KEY,
     &AUTH_SECRET_KEY,
@@ -219,9 +228,16 @@ pub(crate) struct Args {
     #[arg(long)]
     pub username: Option<String>,
 
-    /// Path to the redb metadata file.
+    /// Path to the metadata store file.
+    ///
+    /// The redb backend uses it as a redb file. The SQLite backend uses it as
+    /// a SQLite database file.
     #[arg(long)]
     pub database_path: Option<String>,
+
+    /// Metadata database backend. Accepts `redb` or `sqlite`.
+    #[arg(long)]
+    pub database_backend: Option<String>,
 
     /// HTTP listen port.
     #[arg(long)]
@@ -280,6 +296,7 @@ pub(crate) struct FileConfig {
     pub bot_token: Option<String>,
     pub username: Option<String>,
     pub database_path: Option<String>,
+    pub database_backend: Option<String>,
     pub listen_port: Option<u16>,
     pub auth_access_key: Option<String>,
     pub auth_secret_key: Option<String>,
@@ -340,8 +357,11 @@ pub(crate) struct Config {
     pub bot_token: String,
     pub username: String,
 
-    /// Path to the redb metadata file, for example `"storage.redb"`.
+    /// Path to the metadata store file, for example `"storage.redb"`.
     pub database_path: String,
+
+    /// Metadata database backend. redb is the default.
+    pub database_backend: DatabaseBackend,
 
     pub listen_port: u16,
     pub auth_access_key: String,
@@ -448,6 +468,11 @@ impl Config {
             env,
             parse_text,
             &mut warnings,
+        )?;
+        let database_backend = resolve_database_backend(
+            args.database_backend.as_deref(),
+            env,
+            file.database_backend.as_deref(),
         )?;
         let listen_port = resolve_field(
             &LISTEN_PORT,
@@ -591,6 +616,7 @@ impl Config {
                 bot_token,
                 username,
                 database_path,
+                database_backend,
                 listen_port,
                 auth_access_key,
                 auth_secret_key,
@@ -698,6 +724,43 @@ fn resolve_endpoint(cli: Option<&str>, env: Option<String>, toml: Option<&str>) 
     non_blank(cli)
         .or_else(|| non_blank(env.as_deref()))
         .or_else(|| non_blank(toml))
+}
+
+/// Resolve the metadata backend from the CLI, the environment, TOML, and the
+/// default, in that order.
+///
+/// An unknown value is an error in every source. A silent fallback would open
+/// a different database file.
+fn resolve_database_backend(
+    cli: Option<&str>,
+    env: EnvLookup<'_>,
+    toml: Option<&str>,
+) -> Result<DatabaseBackend, ConfigError> {
+    if let Some(raw) = cli {
+        return DatabaseBackend::parse(raw)
+            .ok_or_else(|| invalid_backend("the --database-backend flag", raw));
+    }
+
+    if let Some((_, raw)) = env_value(&DATABASE_BACKEND, env) {
+        return DatabaseBackend::parse(&raw)
+            .ok_or_else(|| invalid_backend(DATABASE_BACKEND.env_var, &raw));
+    }
+
+    if let Some(raw) = toml {
+        return DatabaseBackend::parse(raw)
+            .ok_or_else(|| invalid_backend("the database_backend TOML key", raw));
+    }
+
+    Ok(DatabaseBackend::Redb)
+}
+
+/// Build the error for an unknown database backend.
+fn invalid_backend(origin: &'static str, raw: &str) -> ConfigError {
+    ConfigError::invalid(
+        &DATABASE_BACKEND,
+        origin,
+        format!("unknown database backend {raw:?}. Use \"redb\" or \"sqlite\"."),
+    )
 }
 
 /// Parse a number from an environment value.
@@ -901,6 +964,7 @@ mod tests {
 
     fn complete_file() -> FileConfig {
         FileConfig {
+            database_backend: Some("redb".to_string()),
             max_concurrent_connections: Some(128),
             telegram_max_concurrent_requests: Some(8),
             telegram_io_timeout_secs: Some(120),
@@ -920,6 +984,7 @@ mod tests {
             "bot_token" => "\"12345:bot-token\"",
             "username" => "\"storage-channel\"",
             "database_path" => "\"storage.redb\"",
+            "database_backend" => "\"redb\"",
             "listen_port" => "8000",
             "auth_access_key" => "\"access-key\"",
             "auth_secret_key" => "\"secret-key\"",
@@ -1001,6 +1066,7 @@ mod tests {
             .expect("the config resolves");
         let config = resolved.config;
 
+        assert_eq!(config.database_backend, DatabaseBackend::Redb);
         assert_eq!(config.max_concurrent_connections, 128);
         assert_eq!(config.telegram_max_concurrent_requests, 8);
         assert_eq!(config.telegram_io_timeout_secs, 120);
@@ -1234,6 +1300,79 @@ mod tests {
         for raw in ["json", "JSON", " JSON \n"] {
             assert_eq!(LogFormat::parse(raw), Some(LogFormat::Json), "{raw}");
         }
+    }
+
+    #[test]
+    fn the_database_backend_defaults_to_redb() {
+        let resolved = resolve_with(empty_args(), &HashMap::new(), required_file())
+            .expect("the config resolves");
+
+        assert_eq!(resolved.config.database_backend, DatabaseBackend::Redb);
+    }
+
+    #[test]
+    fn the_database_backend_resolves_from_toml() {
+        let file = FileConfig {
+            database_backend: Some("sqlite".to_string()),
+            ..required_file()
+        };
+
+        let resolved =
+            resolve_with(empty_args(), &HashMap::new(), file).expect("the config resolves");
+        assert_eq!(resolved.config.database_backend, DatabaseBackend::Sqlite);
+    }
+
+    #[test]
+    fn the_database_backend_resolves_from_the_cli() {
+        let mut args = empty_args();
+        args.database_backend = Some("sqlite".to_string());
+
+        let resolved =
+            resolve_with(args, &HashMap::new(), required_file()).expect("the config resolves");
+        assert_eq!(resolved.config.database_backend, DatabaseBackend::Sqlite);
+    }
+
+    #[test]
+    fn the_database_backend_resolves_from_the_environment() {
+        let env = env_map(&[("TELE_S3_DATABASE_BACKEND", "sqlite")]);
+
+        let resolved =
+            resolve_with(empty_args(), &env, required_file()).expect("the config resolves");
+        assert_eq!(resolved.config.database_backend, DatabaseBackend::Sqlite);
+    }
+
+    #[test]
+    fn an_unknown_database_backend_from_the_cli_is_an_error() {
+        let mut args = empty_args();
+        args.database_backend = Some("postgres".to_string());
+
+        let error = resolve_with(args, &HashMap::new(), required_file())
+            .expect_err("an unknown backend must fail");
+        assert!(error.to_string().contains("--database-backend"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_database_backend_from_toml_is_an_error() {
+        let file = FileConfig {
+            database_backend: Some("postgres".to_string()),
+            ..required_file()
+        };
+
+        let error = resolve_with(empty_args(), &HashMap::new(), file)
+            .expect_err("an unknown backend must fail");
+        assert!(error.to_string().contains("database_backend"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_database_backend_from_the_environment_is_an_error() {
+        let env = env_map(&[("TELE_S3_DATABASE_BACKEND", "postgres")]);
+
+        let error = resolve_with(empty_args(), &env, required_file())
+            .expect_err("an unknown backend must fail");
+        assert!(
+            error.to_string().contains("TELE_S3_DATABASE_BACKEND"),
+            "{error}"
+        );
     }
 
     #[test]
