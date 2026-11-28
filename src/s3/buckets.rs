@@ -211,7 +211,7 @@ mod tests {
     }
 
     async fn test_service() -> TeleS3<Memory<1, 1>> {
-        let store = crate::storage::Store::in_memory().expect("store");
+        let store = crate::storage::MetadataStore::in_memory().expect("store");
         TeleS3::init(Memory::default(), store).await.expect("init")
     }
 

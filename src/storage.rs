@@ -1,18 +1,21 @@
-//! Shared redb metadata store.
+//! Shared metadata store.
 //!
-//! One [`Store`](crate::storage::Store) owns one redb database file. The S3 repository and the
-//! Telegram session store both clone the same handle. A clone is cheap: it
-//! holds an [`Arc`](std::sync::Arc) to the open database.
+//! A [`MetadataStore`](crate::storage::MetadataStore) owns one database file. It is either a redb file or a
+//! SQLite file. The S3 repository and the Telegram session store both clone the
+//! same handle. A clone is cheap.
 //!
-//! redb is synchronous. The S3 repository wraps every operation in
+//! redb is synchronous. The S3 repository wraps every redb operation in
 //! [`tokio::task::spawn_blocking`]. The code never holds a transaction across
 //! an `.await`. The session store uses direct operations for its synchronous
 //! trait methods and `spawn_blocking` for its asynchronous methods.
 //!
-//! Row values are JSON documents. Table keys are ordered, so prefix and range
-//! scans stay possible.
+//! Row values in redb are JSON documents. Table keys are ordered, so prefix and
+//! range scans stay possible.
 
 use std::{path::Path, sync::Arc};
+
+#[cfg(feature = "sqlite")]
+use sea_orm::{Database as SeaOrmDatabase, DatabaseConnection};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -258,6 +261,96 @@ struct Faults {
     fail_blob_insert: std::sync::Mutex<Option<String>>,
 }
 
+/// The metadata database backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatabaseBackend {
+    /// The redb file backend. This is the default.
+    Redb,
+    /// The SQLite backend. The build must include the `sqlite` feature.
+    Sqlite,
+}
+
+impl DatabaseBackend {
+    /// Parse a backend name.
+    ///
+    /// The parser ignores case and surrounding whitespace. It returns `None`
+    /// for an unknown name.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "redb" => Some(Self::Redb),
+            "sqlite" => Some(Self::Sqlite),
+            _ => None,
+        }
+    }
+
+    /// The name this backend has in the configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Redb => "redb",
+            Self::Sqlite => "sqlite",
+        }
+    }
+}
+
+/// The process-level metadata store handle.
+///
+/// The S3 repository and the Telegram session store share one handle. A redb
+/// and a SQLite file are separate stores. The code does not move data from one
+/// backend to the other.
+#[derive(Clone, Debug)]
+pub enum MetadataStore {
+    /// A redb database file.
+    Redb(Store),
+    /// A SeaORM connection to a SQLite database file.
+    #[cfg(feature = "sqlite")]
+    Sqlite(Arc<DatabaseConnection>),
+}
+
+impl MetadataStore {
+    /// Open the metadata store for `backend` at `path`. The code creates the
+    /// file when it does not exist.
+    pub async fn open(backend: DatabaseBackend, path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        match backend {
+            DatabaseBackend::Redb => Ok(Self::Redb(Store::open(path)?)),
+            DatabaseBackend::Sqlite => Self::open_sqlite(path.as_ref()).await,
+        }
+    }
+
+    /// Open an isolated in-memory redb database. Every call returns its own
+    /// database.
+    pub fn in_memory() -> anyhow::Result<Self> {
+        Ok(Self::Redb(Store::in_memory()?))
+    }
+
+    /// Open an isolated in-memory SQLite database. Test support only.
+    #[cfg(all(test, feature = "sqlite"))]
+    pub(crate) async fn in_memory_sqlite() -> anyhow::Result<Self> {
+        let name = uuid::Uuid::new_v4();
+        let url = format!("sqlite:file:memdb-{name}?mode=memory&cache=shared");
+        let db = SeaOrmDatabase::connect(&url).await?;
+
+        Ok(Self::Sqlite(Arc::new(db)))
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn open_sqlite(path: &Path) -> anyhow::Result<Self> {
+        let path_text = path.to_string_lossy();
+        let url = format!("sqlite://{path_text}?mode=rwc");
+        let db = SeaOrmDatabase::connect(&url)
+            .await
+            .map_err(|err| anyhow::anyhow!("open SQLite database {path_text:?}: {err}"))?;
+
+        Ok(Self::Sqlite(Arc::new(db)))
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    async fn open_sqlite(_path: &Path) -> anyhow::Result<Self> {
+        anyhow::bail!(
+            "database backend \"sqlite\" is not available: this build has no \"sqlite\" feature"
+        )
+    }
+}
+
 /// The shared redb store.
 ///
 /// The type is cheap to clone. Every clone refers to the same database file.
@@ -272,8 +365,8 @@ impl Store {
     /// Open a redb database file. The code creates the file when it does not
     /// exist.
     ///
-    /// An existing SQLite database is not opened or imported. This is a clean
-    /// cut.
+    /// A SQLite file at the same path is a different store. The redb backend
+    /// does not open or import it.
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let db = Database::create(path)?;
         let store = Self {
@@ -588,5 +681,40 @@ mod test_support {
             }
             txn.commit().expect("commit");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used, missing_docs)]
+
+    use super::*;
+
+    #[test]
+    fn backend_names_parse() {
+        assert_eq!(DatabaseBackend::parse("redb"), Some(DatabaseBackend::Redb));
+        assert_eq!(
+            DatabaseBackend::parse(" SQLITE "),
+            Some(DatabaseBackend::Sqlite)
+        );
+        assert_eq!(DatabaseBackend::parse("postgres"), None);
+    }
+
+    #[test]
+    fn backend_names_render() {
+        assert_eq!(DatabaseBackend::Redb.as_str(), "redb");
+        assert_eq!(DatabaseBackend::Sqlite.as_str(), "sqlite");
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    #[tokio::test]
+    async fn the_sqlite_backend_names_the_missing_feature() {
+        let error = MetadataStore::open(DatabaseBackend::Sqlite, "unused.sqlite")
+            .await
+            .expect_err("the build has no SQLite feature");
+
+        let message = error.to_string();
+        assert!(message.contains("sqlite"), "{message}");
+        assert!(message.contains("feature"), "{message}");
     }
 }

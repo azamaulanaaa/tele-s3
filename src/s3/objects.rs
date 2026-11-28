@@ -1348,10 +1348,10 @@ mod tests {
 
     use crate::backend::{BackendError, Memory};
     use crate::s3::TeleS3;
-    use crate::storage::{Fault, PublishIntentRow, Store};
+    use crate::storage::{Fault, MetadataStore, PublishIntentRow};
 
     async fn test_service() -> TeleS3<Memory<1, 1>> {
-        let store = Store::in_memory().expect("store");
+        let store = MetadataStore::in_memory().expect("store");
         TeleS3::init(Memory::default(), store).await.expect("init")
     }
 
@@ -1414,7 +1414,7 @@ mod tests {
     }
 
     async fn flaky_write_service() -> TeleS3<FlakyWrite> {
-        let store = Store::in_memory().expect("store");
+        let store = MetadataStore::in_memory().expect("store");
         TeleS3::init(
             FlakyWrite {
                 inner: Memory::default(),
@@ -1428,7 +1428,7 @@ mod tests {
     }
 
     async fn intents(svc: &TeleS3<impl Backend>) -> Vec<PublishIntentRow> {
-        svc.repo.store.all_publish_intents()
+        svc.repo.redb_store().all_publish_intents()
     }
 
     #[test]
@@ -1502,7 +1502,7 @@ mod tests {
 
     /// A service with enough backend capacity for the ranged GET fixtures.
     async fn ranged_get_service() -> TeleS3<Memory<8, 8>> {
-        let store = Store::in_memory().expect("store");
+        let store = MetadataStore::in_memory().expect("store");
         TeleS3::init(Memory::default(), store).await.expect("init")
     }
 
@@ -1950,7 +1950,7 @@ mod tests {
 
     /// Make every bucket lookup fail while leaving object reads working.
     async fn break_versioning_lookup(svc: &TeleS3<Memory<1, 1>>) {
-        svc.repo.store.set_fault(Fault::BucketRead, true);
+        svc.repo.redb_store().set_fault(Fault::BucketRead, true);
     }
 
     /// A versioning lookup that fails must surface, not read as "unversioned".
@@ -2262,7 +2262,9 @@ mod tests {
 
     /// Make every update of a publish intent fail.
     async fn refuse_publish_intent_updates(svc: &TeleS3<impl Backend>) {
-        svc.repo.store.set_fault(Fault::PublishIntentUpdate, true);
+        svc.repo
+            .redb_store()
+            .set_fault(Fault::PublishIntentUpdate, true);
     }
 
     #[tokio::test]
@@ -2734,7 +2736,7 @@ mod tests {
     async fn replaced_object_propagates_a_repository_read_failure() {
         let svc = test_service().await;
         seed_unversioned_object(&svc, "b", "old").await;
-        svc.repo.store.set_fault(Fault::ObjectRead, true);
+        svc.repo.redb_store().set_fault(Fault::ObjectRead, true);
 
         let err = svc
             .replaced_object("b", "old")

@@ -321,11 +321,11 @@ pub struct GrammersConfig {
     pub bot_token: String,
     /// Where the `MTProto` session (auth keys and DC state) is persisted.
     ///
-    /// Not a separate database: `main` passes the same redb store that holds
-    /// the object metadata. Losing this database costs a re-login rather than
-    /// data. The bytes are messages in the peer. Only the keys naming them
-    /// live in the metadata store.
-    pub store: crate::storage::Store,
+    /// Not a separate database: `main` passes the same metadata store that
+    /// holds the object metadata. Losing this database costs a re-login rather
+    /// than data. The bytes are messages in the peer. Only the keys naming
+    /// them live in the metadata store.
+    pub store: crate::storage::MetadataStore,
     /// The chat every object is stored in.
     ///
     /// Resolved once at [`Grammers::init`]. A key is a message id in this

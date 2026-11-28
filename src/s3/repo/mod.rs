@@ -1,14 +1,15 @@
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
 use s3s::{S3Error, S3ErrorCode, S3Result};
 use tracing::instrument;
 
-mod blobs;
-mod buckets;
-mod multipart;
-mod objects;
+mod redb;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 
-pub(crate) use multipart::{MultipartCompletion, MultipartUploadStateUpdate};
-
-use crate::storage::Store;
+#[cfg(all(test, feature = "sqlite"))]
+mod parity;
 
 /// Precondition for a compare-and-swap object write.
 pub(crate) enum PutCondition {
@@ -23,11 +24,6 @@ pub(crate) enum PutCondition {
     /// If-None-Match with a specific `ETag`: fail only if the object exists
     /// and its stored `ETag` matches.
     IfNoneMatch(String),
-}
-
-/// S3 metadata repository over one shared redb store.
-pub(crate) struct Repository {
-    pub(crate) store: Store,
 }
 
 /// Field bundle for writing an object row.
@@ -45,10 +41,103 @@ pub(crate) struct ObjectWrite {
     pub tags: serde_json::Value,
 }
 
+/// Field bundle for writing an in-progress multipart upload's state row.
+///
+/// Three of these are positional JSON payloads, so a swapped pair would
+/// compile cleanly and silently corrupt the upload. Naming the fields keeps
+/// every call site self-checking.
+#[derive(Debug)]
+pub(crate) struct MultipartUploadStateUpdate {
+    pub(crate) bucket: String,
+    pub(crate) key: String,
+    pub(crate) upload_id: String,
+    pub(crate) content_type: Option<String>,
+    /// x-amz-meta-* map as a JSON object. Empty object when none.
+    pub(crate) user_metadata: serde_json::Value,
+    /// Object tag-set as a JSON array of {key, value}. Empty array when none.
+    pub(crate) tags: serde_json::Value,
+    pub(crate) content: serde_json::Value,
+}
+
+/// Field bundle for completing one upload: the upload identity, the content
+/// the caller built the object from, the object write, and the references
+/// the completion retires.
+pub(crate) struct MultipartCompletion {
+    pub(crate) bucket: String,
+    pub(crate) key: String,
+    pub(crate) upload_id: String,
+    /// Raw state content the object was built from.
+    pub(crate) expected_content: serde_json::Value,
+    pub(crate) data: ObjectWrite,
+    pub(crate) condition: PutCondition,
+    /// Parts left out of the object and, for an unversioned bucket, the
+    /// object it replaces.
+    pub(crate) release_ids: Vec<String>,
+}
+
+/// One row of a `ListObjects` or `ListObjectsV2` page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(sea_orm::FromQueryResult))]
+pub(crate) struct ObjectListRow {
+    /// The key. It is also the `next_marker` cursor. It is also the input to
+    /// the handler's `CommonPrefix` rollup.
+    pub id: String,
+    pub size: u32,
+    pub last_modified: DateTime<Utc>,
+}
+
+/// One row of a `ListObjectVersions` page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(sea_orm::FromQueryResult))]
+pub(crate) struct ObjectVersionRow {
+    /// The key. It is also the `next_key_marker` cursor. It is also the
+    /// `CommonPrefix` input.
+    pub id: String,
+    /// Also the `next_version_id_marker` cursor.
+    pub version_id: String,
+    pub is_latest: bool,
+    /// Splits the page into versions and delete markers.
+    pub is_delete_marker: bool,
+    pub size: u32,
+    pub last_modified: DateTime<Utc>,
+    /// Rendered as the version's `e_tag`.
+    pub etag: Option<String>,
+}
+
+/// An S3 metadata repository over one metadata store.
+pub(crate) enum Repository {
+    Redb(redb::Repository),
+    #[cfg(feature = "sqlite")]
+    Sqlite(sqlite::Repository),
+}
+
 impl Repository {
+    /// Open the repository and create the schema it needs.
     #[instrument(skip(store), level = "debug")]
-    pub(crate) async fn init(store: Store) -> anyhow::Result<Self> {
-        Ok(Self { store })
+    pub(crate) async fn init(store: crate::storage::MetadataStore) -> anyhow::Result<Self> {
+        match store {
+            crate::storage::MetadataStore::Redb(store) => {
+                Ok(Self::Redb(redb::Repository::init(store).await?))
+            }
+            #[cfg(feature = "sqlite")]
+            crate::storage::MetadataStore::Sqlite(db) => {
+                Ok(Self::Sqlite(sqlite::Repository::init((*db).clone()).await?))
+            }
+        }
+    }
+
+    /// The redb store behind this repository. Test support only.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the repository uses the SQLite backend.
+    #[cfg(test)]
+    pub(crate) fn redb_store(&self) -> &crate::storage::Store {
+        match self {
+            Self::Redb(repo) => &repo.store,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(_) => panic!("the test requested the redb store from a SQLite repository"),
+        }
     }
 
     /// The `size` columns are 32-bit. Reject anything larger instead of
@@ -57,36 +146,613 @@ impl Repository {
         u32::try_from(size).map_err(|_| S3Error::new(S3ErrorCode::EntityTooLarge))
     }
 
-    /// Fail when a test fault is active. Always a no-op in production.
-    pub(super) fn inject(&self, fault: crate::storage::Fault) -> S3Result<()> {
-        if self.store.fault(fault) {
-            return Err(S3Error::internal_error(std::io::Error::other(
-                "injected storage failure",
-            )));
+    pub(crate) async fn get_bucket_versioning(&self, bucket: &str) -> S3Result<Option<String>> {
+        match self {
+            Self::Redb(repo) => repo.get_bucket_versioning(bucket).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.get_bucket_versioning(bucket).await,
         }
-
-        Ok(())
     }
-}
 
-impl From<crate::storage::StoreError> for S3Error {
-    fn from(err: crate::storage::StoreError) -> Self {
-        S3Error::internal_error(err)
+    pub(crate) async fn put_bucket_versioning(
+        &self,
+        bucket: &str,
+        status: Option<String>,
+    ) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.put_bucket_versioning(bucket, status).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.put_bucket_versioning(bucket, status).await,
+        }
     }
-}
 
-/// Convert a redb or JSON result into an S3 result.
-pub(super) trait StoreResultExt<T> {
-    /// Map any stored error to an S3 internal error.
-    fn store(self) -> S3Result<T>;
-}
+    pub(crate) async fn create_bucket(&self, name: String, region: Option<String>) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.create_bucket(name, region).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.create_bucket(name, region).await,
+        }
+    }
 
-impl<T, E> StoreResultExt<T> for Result<T, E>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    fn store(self) -> S3Result<T> {
-        self.map_err(S3Error::internal_error)
+    pub(crate) async fn list_buckets(&self) -> S3Result<Vec<crate::storage::BucketRow>> {
+        match self {
+            Self::Redb(repo) => repo.list_buckets().await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.list_buckets().await,
+        }
+    }
+
+    pub(crate) async fn delete_bucket(&self, name: &str) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.delete_bucket(name).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.delete_bucket(name).await,
+        }
+    }
+
+    pub(crate) async fn get_bucket_object_count(&self, name: &str) -> S3Result<u64> {
+        match self {
+            Self::Redb(repo) => repo.get_bucket_object_count(name).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.get_bucket_object_count(name).await,
+        }
+    }
+
+    pub(crate) async fn bucket_exists(&self, name: &str) -> S3Result<bool> {
+        match self {
+            Self::Redb(repo) => repo.bucket_exists(name).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.bucket_exists(name).await,
+        }
+    }
+
+    pub(crate) async fn get_bucket(&self, name: &str) -> S3Result<crate::storage::BucketRow> {
+        match self {
+            Self::Redb(repo) => repo.get_bucket(name).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.get_bucket(name).await,
+        }
+    }
+
+    pub(crate) async fn get_object_version(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+    ) -> S3Result<crate::storage::ObjectRow> {
+        match self {
+            Self::Redb(repo) => repo.get_object_version(bucket, key, version_id).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.get_object_version(bucket, key, version_id).await,
+        }
+    }
+
+    pub(crate) async fn cas_put_object(
+        &self,
+        bucket: String,
+        key: String,
+        data: ObjectWrite,
+        condition: PutCondition,
+    ) -> S3Result<String> {
+        match self {
+            Self::Redb(repo) => repo.cas_put_object(bucket, key, data, condition).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.cas_put_object(bucket, key, data, condition).await,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn publish_object_with_new_blob(
+        &self,
+        blob_id: String,
+        publish_id: Option<&str>,
+        bucket: String,
+        key: String,
+        data: ObjectWrite,
+        condition: PutCondition,
+    ) -> S3Result<String> {
+        match self {
+            Self::Redb(repo) => {
+                repo.publish_object_with_new_blob(blob_id, publish_id, bucket, key, data, condition)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.publish_object_with_new_blob(blob_id, publish_id, bucket, key, data, condition)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn set_object_tags_versioned(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+        tags: serde_json::Value,
+    ) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => {
+                repo.set_object_tags_versioned(bucket, key, version_id, tags)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.set_object_tags_versioned(bucket, key, version_id, tags)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn latest_version_id(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> S3Result<Option<String>> {
+        match self {
+            Self::Redb(repo) => repo.latest_version_id(bucket, key).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.latest_version_id(bucket, key).await,
+        }
+    }
+
+    pub(crate) async fn get_latest_raw(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> S3Result<Option<crate::storage::ObjectRow>> {
+        match self {
+            Self::Redb(repo) => repo.get_latest_raw(bucket, key).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.get_latest_raw(bucket, key).await,
+        }
+    }
+
+    pub(crate) async fn upsert_object(
+        &self,
+        bucket: String,
+        key: String,
+        data: ObjectWrite,
+    ) -> S3Result<String> {
+        match self {
+            Self::Redb(repo) => repo.upsert_object(bucket, key, data).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.upsert_object(bucket, key, data).await,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn object_exists(&self, bucket: &str, key: &str) -> S3Result<bool> {
+        match self {
+            Self::Redb(repo) => repo.object_exists(bucket, key).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.object_exists(bucket, key).await,
+        }
+    }
+
+    pub(crate) async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> S3Result<crate::storage::ObjectRow> {
+        match self {
+            Self::Redb(repo) => repo.get_object(bucket, key).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.get_object(bucket, key).await,
+        }
+    }
+
+    pub(crate) async fn delete_object_versioned(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+    ) -> S3Result<(Option<crate::storage::ObjectRow>, bool)> {
+        match self {
+            Self::Redb(repo) => repo.delete_object_versioned(bucket, key, version_id).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.delete_object_versioned(bucket, key, version_id).await,
+        }
+    }
+
+    pub(crate) async fn list_objects(
+        &self,
+        bucket: &str,
+        prefix: Option<String>,
+        delimiter: Option<String>,
+        marker: Option<String>,
+        limit: u64,
+    ) -> S3Result<Vec<ObjectListRow>> {
+        match self {
+            Self::Redb(repo) => {
+                repo.list_objects(bucket, prefix, delimiter, marker, limit)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.list_objects(bucket, prefix, delimiter, marker, limit)
+                    .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn list_object_versions(
+        &self,
+        bucket: &str,
+        prefix: Option<String>,
+        delimiter: Option<String>,
+        key_marker: Option<String>,
+        version_id_marker: Option<String>,
+        max_keys: Option<i32>,
+    ) -> S3Result<(Vec<ObjectVersionRow>, Vec<ObjectVersionRow>)> {
+        match self {
+            Self::Redb(repo) => {
+                repo.list_object_versions(
+                    bucket,
+                    prefix,
+                    delimiter,
+                    key_marker,
+                    version_id_marker,
+                    max_keys,
+                )
+                .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.list_object_versions(
+                    bucket,
+                    prefix,
+                    delimiter,
+                    key_marker,
+                    version_id_marker,
+                    max_keys,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn register_new_blob(&self, id: String, size: u64) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.register_new_blob(id, size).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.register_new_blob(id, size).await,
+        }
+    }
+
+    pub(crate) async fn record_publish_intent(
+        &self,
+        publish_id: String,
+        bucket_id: String,
+        object_id: String,
+        size: u64,
+    ) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => {
+                repo.record_publish_intent(publish_id, bucket_id, object_id, size)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.record_publish_intent(publish_id, bucket_id, object_id, size)
+                    .await
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn resolve_publish_intent(
+        &self,
+        publish_id: &str,
+        blob_id: String,
+    ) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.resolve_publish_intent(publish_id, blob_id).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.resolve_publish_intent(publish_id, blob_id).await,
+        }
+    }
+
+    pub(crate) async fn pending_publish_intents(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: u64,
+    ) -> S3Result<Vec<crate::storage::PublishIntentRow>> {
+        match self {
+            Self::Redb(repo) => repo.pending_publish_intents(older_than, limit).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.pending_publish_intents(older_than, limit).await,
+        }
+    }
+
+    pub(crate) async fn clear_publish_intents(&self, publish_ids: &[String]) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.clear_publish_intents(publish_ids).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.clear_publish_intents(publish_ids).await,
+        }
+    }
+
+    pub(crate) async fn acquire_blob_refs(&self, items: &[(String, u64)]) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.acquire_blob_refs(items).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.acquire_blob_refs(items).await,
+        }
+    }
+
+    pub(crate) async fn release_blob_refs(&self, ids: &[String]) -> S3Result<Vec<String>> {
+        match self {
+            Self::Redb(repo) => repo.release_blob_refs(ids).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.release_blob_refs(ids).await,
+        }
+    }
+
+    pub(crate) async fn claim_released_blob_rows(&self, ids: &[String]) -> S3Result<Vec<String>> {
+        match self {
+            Self::Redb(repo) => repo.claim_released_blob_rows(ids).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.claim_released_blob_rows(ids).await,
+        }
+    }
+
+    pub(crate) async fn restore_released_blob_rows(&self, ids: &[String]) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.restore_released_blob_rows(ids).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.restore_released_blob_rows(ids).await,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn blob_ref_count(&self, id: &str) -> S3Result<i64> {
+        match self {
+            Self::Redb(repo) => repo.blob_ref_count(id).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.blob_ref_count(id).await,
+        }
+    }
+
+    pub(crate) async fn blob_ref_counts(&self, ids: &[String]) -> S3Result<HashMap<String, i64>> {
+        match self {
+            Self::Redb(repo) => repo.blob_ref_counts(ids).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.blob_ref_counts(ids).await,
+        }
+    }
+
+    pub(crate) async fn delete_released_blob_rows(&self, ids: &[String]) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.delete_released_blob_rows(ids).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.delete_released_blob_rows(ids).await,
+        }
+    }
+
+    pub(crate) async fn reconcile_orphan_blobs(
+        &self,
+        older_than: DateTime<Utc>,
+    ) -> S3Result<usize> {
+        match self {
+            Self::Redb(repo) => repo.reconcile_orphan_blobs(older_than).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.reconcile_orphan_blobs(older_than).await,
+        }
+    }
+
+    pub(crate) async fn upsert_multipart_upload_state(
+        &self,
+        update: MultipartUploadStateUpdate,
+    ) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.upsert_multipart_upload_state(update).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.upsert_multipart_upload_state(update).await,
+        }
+    }
+
+    pub(crate) async fn list_multipart_uploads(
+        &self,
+        bucket: &str,
+        prefix: Option<&str>,
+        key_marker: Option<&str>,
+        upload_id_marker: Option<&str>,
+        max_uploads: Option<i32>,
+    ) -> S3Result<(Vec<crate::storage::MultipartUploadRow>, bool)> {
+        match self {
+            Self::Redb(repo) => {
+                repo.list_multipart_uploads(
+                    bucket,
+                    prefix,
+                    key_marker,
+                    upload_id_marker,
+                    max_uploads,
+                )
+                .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.list_multipart_uploads(
+                    bucket,
+                    prefix,
+                    key_marker,
+                    upload_id_marker,
+                    max_uploads,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn get_bucket_upload_count(&self, bucket: &str) -> S3Result<u64> {
+        match self {
+            Self::Redb(repo) => repo.get_bucket_upload_count(bucket).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.get_bucket_upload_count(bucket).await,
+        }
+    }
+
+    pub(crate) async fn get_multipart_upload_state(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+    ) -> S3Result<crate::storage::MultipartUploadRow> {
+        match self {
+            Self::Redb(repo) => {
+                repo.get_multipart_upload_state(bucket, key, upload_id)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.get_multipart_upload_state(bucket, key, upload_id)
+                    .await
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn delete_multipart_upload_state(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+    ) -> S3Result<Option<crate::storage::MultipartUploadRow>> {
+        match self {
+            Self::Redb(repo) => {
+                repo.delete_multipart_upload_state(bucket, key, upload_id)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.delete_multipart_upload_state(bucket, key, upload_id)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn delete_multipart_upload_state_releasing_blobs<F>(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        extract_ids: F,
+    ) -> S3Result<Option<Vec<String>>>
+    where
+        F: FnOnce(&serde_json::Value) -> S3Result<Vec<String>> + Send + 'static,
+    {
+        match self {
+            Self::Redb(repo) => {
+                repo.delete_multipart_upload_state_releasing_blobs(
+                    bucket,
+                    key,
+                    upload_id,
+                    extract_ids,
+                )
+                .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.delete_multipart_upload_state_releasing_blobs(
+                    bucket,
+                    key,
+                    upload_id,
+                    extract_ids,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn complete_multipart_upload(
+        &self,
+        completion: MultipartCompletion,
+    ) -> S3Result<(String, Vec<String>)> {
+        match self {
+            Self::Redb(repo) => repo.complete_multipart_upload(completion).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => repo.complete_multipart_upload(completion).await,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn set_multipart_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: i32,
+        part: crate::s3::types::MultipartUploadPart,
+        resolve: Option<(&str, &str)>,
+    ) -> S3Result<Vec<String>> {
+        match self {
+            Self::Redb(repo) => {
+                repo.set_multipart_part(bucket, key, upload_id, part_number, part, resolve)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.set_multipart_part(bucket, key, upload_id, part_number, part, resolve)
+                    .await
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn cas_update_multipart_content<F>(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        action: F,
+    ) -> S3Result<()>
+    where
+        F: FnMut(&mut serde_json::Value) -> S3Result<()> + Send + 'static,
+    {
+        match self {
+            Self::Redb(repo) => {
+                repo.cas_update_multipart_content(bucket, key, upload_id, action)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.cas_update_multipart_content(bucket, key, upload_id, action)
+                    .await
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn cas_update_multipart_content_and_resolve<F>(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        publish_id: &str,
+        blob_id: &str,
+        action: F,
+    ) -> S3Result<()>
+    where
+        F: FnMut(&mut serde_json::Value) -> S3Result<()> + Send + 'static,
+    {
+        match self {
+            Self::Redb(repo) => {
+                repo.cas_update_multipart_content_and_resolve(
+                    bucket, key, upload_id, publish_id, blob_id, action,
+                )
+                .await
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(repo) => {
+                repo.cas_update_multipart_content_and_resolve(
+                    bucket, key, upload_id, publish_id, blob_id, action,
+                )
+                .await
+            }
+        }
     }
 }
 
@@ -94,10 +760,10 @@ where
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, missing_docs)]
     use super::*;
-    use crate::storage::Store;
+    use crate::storage::MetadataStore;
 
     async fn repo() -> Repository {
-        let store = Store::in_memory().expect("store");
+        let store = MetadataStore::in_memory().expect("store");
         Repository::init(store).await.expect("init")
     }
 

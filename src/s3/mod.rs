@@ -23,7 +23,7 @@ use s3s::{
 use tracing::instrument;
 
 use crate::backend::{Backend, BackendError, ReclaimOutcome};
-use crate::storage::Store;
+use crate::storage::MetadataStore;
 
 mod buckets;
 // Visible crate-wide so the admin endpoints can assert their reserved path
@@ -92,7 +92,7 @@ fn intent_disposition(outcome: &Result<ReclaimOutcome, BackendError>) -> IntentD
 impl<B: Backend> TeleS3<B> {
     /// Initialize the S3 service with a backend and store.
     #[instrument(skip(backend, store), level = "debug", err)]
-    pub async fn init(backend: B, store: Store) -> anyhow::Result<Self> {
+    pub async fn init(backend: B, store: MetadataStore) -> anyhow::Result<Self> {
         let repo = repo::Repository::init(store).await?;
 
         Ok(Self { backend, repo })
@@ -591,7 +591,7 @@ mod tests {
 
     use super::*;
     use crate::backend::{BoxedAsyncReader, Memory, ReadOutcome};
-    use crate::storage::{PublishIntentRow, Store};
+    use crate::storage::{MetadataStore, PublishIntentRow};
 
     /// A backend whose deletes can fail on demand. The test observes release ordering.
     struct FlakyDelete {
@@ -760,14 +760,14 @@ mod tests {
     }
 
     async fn service(fail_delete: bool) -> TeleS3<FlakyDelete> {
-        let store = Store::in_memory().expect("store");
+        let store = MetadataStore::in_memory().expect("store");
         TeleS3::init(FlakyDelete::new(fail_delete), store)
             .await
             .expect("init")
     }
 
     async fn paused_service() -> TeleS3<PausedDelete> {
-        let store = Store::in_memory().expect("store");
+        let store = MetadataStore::in_memory().expect("store");
         TeleS3::init(PausedDelete::new(), store)
             .await
             .expect("init")
@@ -775,7 +775,7 @@ mod tests {
 
     /// A service over a scripted backend, so every reclaim arm is reachable.
     async fn scripted(outcome: Result<ReclaimOutcome, BackendError>) -> TeleS3<ScriptedReclaim> {
-        let store = Store::in_memory().expect("store");
+        let store = MetadataStore::in_memory().expect("store");
         TeleS3::init(ScriptedReclaim::answering(outcome), store)
             .await
             .expect("init")
@@ -789,21 +789,23 @@ mod tests {
     ) {
         let created_at = chrono::Local::now().to_utc() - age;
 
-        svc.repo.store.seed_publish_intent(&PublishIntentRow {
-            publish_id: publish_id.to_string(),
-            bucket_id: "b".into(),
-            object_id: "k".into(),
-            size: 1,
-            blob_id: None,
-            created_at,
-            resolved_at: None,
-        });
+        svc.repo
+            .redb_store()
+            .seed_publish_intent(&PublishIntentRow {
+                publish_id: publish_id.to_string(),
+                bucket_id: "b".into(),
+                object_id: "k".into(),
+                size: 1,
+                blob_id: None,
+                created_at,
+                resolved_at: None,
+            });
     }
 
     async fn pending_intents<B: Backend>(svc: &TeleS3<B>) -> Vec<String> {
         let mut ids: Vec<String> = svc
             .repo
-            .store
+            .redb_store()
             .all_publish_intents()
             .into_iter()
             .map(|row| row.publish_id)
@@ -1009,7 +1011,7 @@ mod tests {
     async fn blob_rows<B: Backend>(svc: &TeleS3<B>) -> Vec<i64> {
         let mut rows: Vec<i64> = svc
             .repo
-            .store
+            .redb_store()
             .all_blobs()
             .into_iter()
             .map(|row| row.refs)

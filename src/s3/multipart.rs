@@ -834,10 +834,10 @@ mod tests {
     use super::*;
     use crate::backend::{Memory, ReadOutcome};
     use crate::s3::TeleS3;
-    use crate::storage::{BlobRow, Fault, PublishIntentRow, Store};
+    use crate::storage::{BlobRow, Fault, MetadataStore, PublishIntentRow};
 
     async fn test_service_with_upload() -> (TeleS3<Memory<2, 1>>, String) {
-        let store = Store::in_memory().expect("store");
+        let store = MetadataStore::in_memory().expect("store");
         let svc = TeleS3::init(Memory::default(), store).await.expect("init");
         svc.repo
             .create_bucket("b".into(), None)
@@ -860,16 +860,18 @@ mod tests {
     }
 
     async fn intents(svc: &TeleS3<impl Backend>) -> Vec<PublishIntentRow> {
-        svc.repo.store.all_publish_intents()
+        svc.repo.redb_store().all_publish_intents()
     }
 
     async fn blob_rows(svc: &TeleS3<impl Backend>) -> Vec<BlobRow> {
-        svc.repo.store.all_blobs()
+        svc.repo.redb_store().all_blobs()
     }
 
     /// Make every update of a publish intent fail.
     async fn refuse_publish_intent_updates(svc: &TeleS3<impl Backend>) {
-        svc.repo.store.set_fault(Fault::PublishIntentUpdate, true);
+        svc.repo
+            .redb_store()
+            .set_fault(Fault::PublishIntentUpdate, true);
     }
 
     fn list_parts_req(upload_id: &str, max_parts: Option<i32>) -> S3Request<ListPartsInput> {
@@ -1048,26 +1050,26 @@ mod tests {
 
     /// Make every blob update fail, as a storage fault would.
     async fn fail_blob_updates<B: crate::backend::Backend>(svc: &TeleS3<B>) {
-        svc.repo.store.set_fault(Fault::BlobRelease, true);
+        svc.repo.redb_store().set_fault(Fault::BlobRelease, true);
     }
 
     async fn allow_blob_updates<B: crate::backend::Backend>(svc: &TeleS3<B>) {
-        svc.repo.store.set_fault(Fault::BlobRelease, false);
+        svc.repo.redb_store().set_fault(Fault::BlobRelease, false);
     }
 
     /// Make the upload-state row reject deletion, as a storage fault would.
     async fn fail_state_delete<B: crate::backend::Backend>(svc: &TeleS3<B>) {
-        svc.repo.store.set_fault(Fault::StateDelete, true);
+        svc.repo.redb_store().set_fault(Fault::StateDelete, true);
     }
 
     async fn allow_state_delete<B: crate::backend::Backend>(svc: &TeleS3<B>) {
-        svc.repo.store.set_fault(Fault::StateDelete, false);
+        svc.repo.redb_store().set_fault(Fault::StateDelete, false);
     }
 
     /// Make `get_object` fail. Everything the completion path touches before
     /// it keeps working. That includes the upload state and its parts.
     async fn break_object_lookup<B: crate::backend::Backend>(svc: &TeleS3<B>) {
-        svc.repo.store.set_fault(Fault::ObjectRead, true);
+        svc.repo.redb_store().set_fault(Fault::ObjectRead, true);
     }
 
     /// A failed read of the object being replaced must abort the completion. It
