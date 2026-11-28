@@ -350,6 +350,73 @@ async fn versioning_and_delete_markers_match_across_backends() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writes_match_across_backends() {
+    use std::sync::Arc;
+
+    use futures::future::join_all;
+
+    for (name, repo) in backends().await {
+        let repo = Arc::new(repo);
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+
+        let puts = (0..10).map(|index| {
+            let repo = Arc::clone(&repo);
+            async move {
+                repo.cas_put_object(
+                    "b".into(),
+                    "k".into(),
+                    write(&format!("e{index}")),
+                    PutCondition::None,
+                )
+                .await
+            }
+        });
+        let results = join_all(puts).await;
+        for result in &results {
+            assert!(
+                result.is_ok(),
+                "{name}: a concurrent put must queue, not fail: {result:?}"
+            );
+        }
+
+        let (versions, markers) = repo
+            .list_object_versions("b", None, None, None, None, Some(20))
+            .await
+            .expect("list versions");
+        assert!(markers.is_empty(), "{name}");
+        assert_eq!(versions.len(), 10, "{name}: one row per put");
+        assert_eq!(
+            versions.iter().filter(|row| row.is_latest).count(),
+            1,
+            "{name}: exactly one latest row"
+        );
+
+        let creates = (0..10).map(|_| {
+            let repo = Arc::clone(&repo);
+            async move { repo.create_bucket("race".into(), None).await }
+        });
+        let results = join_all(creates).await;
+        let created = results.iter().filter(|result| result.is_ok()).count();
+        let existing = results
+            .iter()
+            .filter(|result| {
+                matches!(result, Err(err) if *err.code() == S3ErrorCode::BucketAlreadyExists)
+            })
+            .count();
+        assert_eq!(created, 1, "{name}: exactly one create wins");
+        assert_eq!(
+            existing, 9,
+            "{name}: every other create reports the conflict"
+        );
+    }
+}
+
 #[tokio::test]
 async fn cas_conditions_match_across_backends() {
     for (name, repo) in backends().await {
