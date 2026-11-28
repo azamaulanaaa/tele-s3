@@ -487,107 +487,122 @@ impl<B: Backend> TeleS3<B> {
             .collect();
         self.repo.acquire_blob_refs(&acquire_items).await?;
 
-        let content_json = serde_json::to_value(&metadata).map_err(S3Error::internal_error)?;
+        // The destination now owns references on the source blobs. If a later
+        // step fails, release those references before the error returns. The
+        // acquire runs before any release, so a self-copy keeps its references.
+        let result: S3Result<S3Response<CopyObjectOutput>> = async {
+            let content_json = serde_json::to_value(&metadata).map_err(S3Error::internal_error)?;
 
-        let versioning_status = self.repo.get_bucket_versioning(&req.input.bucket).await?;
-        let is_versioned = versioning_status.is_some();
+            let versioning_status = self.repo.get_bucket_versioning(&req.input.bucket).await?;
+            let is_versioned = versioning_status.is_some();
 
-        // Absence is a normal outcome here (copying onto a key that does not
-        // exist yet) and must stay a silent no-op; a failed read must not.
-        let old_object = self
-            .replaced_object(&req.input.bucket, &req.input.key)
-            .await?;
+            // Absence is a normal outcome here (copying onto a key that does not
+            // exist yet) and must stay a silent no-op; a failed read must not.
+            let old_object = self
+                .replaced_object(&req.input.bucket, &req.input.key)
+                .await?;
 
-        let delete_old_future = if is_versioned {
-            None
-        } else if let Some(old) = old_object {
-            let old_metadata: Metadata =
-                serde_json::from_value(old.content).map_err(S3Error::internal_error)?;
-            Some(self.release_blobs(old_metadata.item.into_iter().map(|v| v.id).collect()))
-        } else {
-            None
-        };
+            let delete_old_future = if is_versioned {
+                None
+            } else if let Some(old) = old_object {
+                let old_metadata: Metadata =
+                    serde_json::from_value(old.content).map_err(S3Error::internal_error)?;
+                Some(self.release_blobs(old_metadata.item.into_iter().map(|v| v.id).collect()))
+            } else {
+                None
+            };
 
-        let is_replace = req
-            .input
-            .metadata_directive
-            .as_ref()
-            .is_some_and(|d| d.as_str() == "REPLACE");
+            let is_replace = req
+                .input
+                .metadata_directive
+                .as_ref()
+                .is_some_and(|d| d.as_str() == "REPLACE");
 
-        let user_metadata = if is_replace {
-            metadata_to_json(req.input.metadata.clone())
-        } else {
-            // AWS MetadataDirective defaults to COPY; carry source metadata.
-            model.user_metadata.clone()
-        };
+            let user_metadata = if is_replace {
+                metadata_to_json(req.input.metadata.clone())
+            } else {
+                // AWS MetadataDirective defaults to COPY; carry source metadata.
+                model.user_metadata.clone()
+            };
 
-        // Content-Type follows the same directive semantics in S3; when
-        // REPLACE is specified the request value (if any) takes effect,
-        // otherwise the source is preserved.
-        let content_type = if is_replace {
-            req.input
-                .content_type
-                .clone()
-                .or(model.content_type.clone())
-        } else {
-            model.content_type.clone()
-        };
+            // Content-Type follows the same directive semantics in S3; when
+            // REPLACE is specified the request value (if any) takes effect,
+            // otherwise the source is preserved.
+            let content_type = if is_replace {
+                req.input
+                    .content_type
+                    .clone()
+                    .or(model.content_type.clone())
+            } else {
+                model.content_type.clone()
+            };
 
-        let checksums = if is_replace {
-            // New metadata implies new object semantics; do not carry
-            // stale checksums unless the caller also supplies them
-            // (CopyObject does not carry checksum headers, so clear).
-            serde_json::json!({})
-        } else {
-            // The bytes are identical on a metadata-level copy, so the
-            // source checksums remain valid for the destination.
-            model.checksums.clone()
-        };
+            let checksums = if is_replace {
+                // New metadata implies new object semantics; do not carry
+                // stale checksums unless the caller also supplies them
+                // (CopyObject does not carry checksum headers, so clear).
+                serde_json::json!({})
+            } else {
+                // The bytes are identical on a metadata-level copy, so the
+                // source checksums remain valid for the destination.
+                model.checksums.clone()
+            };
 
-        // TaggingDirective defaults to COPY; REPLACE takes x-amz-tagging.
-        let is_tag_replace = req
-            .input
-            .tagging_directive
-            .as_ref()
-            .is_some_and(|d| d.as_str() == "REPLACE");
-        let tags = if is_tag_replace {
-            tagging_header_to_json(req.input.tagging.as_deref())?
-        } else {
-            model.tags.clone()
-        };
+            // TaggingDirective defaults to COPY; REPLACE takes x-amz-tagging.
+            let is_tag_replace = req
+                .input
+                .tagging_directive
+                .as_ref()
+                .is_some_and(|d| d.as_str() == "REPLACE");
+            let tags = if is_tag_replace {
+                tagging_header_to_json(req.input.tagging.as_deref())?
+            } else {
+                model.tags.clone()
+            };
 
-        let data = ObjectWrite {
-            size,
-            content_type,
-            etag: model.etag.clone(),
-            content: content_json,
-            user_metadata,
-            checksums,
-            tags,
-        };
+            let data = ObjectWrite {
+                size,
+                content_type,
+                etag: model.etag.clone(),
+                content: content_json,
+                user_metadata,
+                checksums,
+                tags,
+            };
 
-        let version_id = self
-            .repo
-            .upsert_object(req.input.bucket.clone(), req.input.key.clone(), data)
-            .await?;
+            let version_id = self
+                .repo
+                .upsert_object(req.input.bucket.clone(), req.input.key.clone(), data)
+                .await?;
 
-        if let Some(delete_old_future) = delete_old_future {
-            delete_old_future.await?;
-        }
+            if let Some(delete_old_future) = delete_old_future {
+                delete_old_future.await?;
+            }
 
-        let response_version_id = if is_versioned { Some(version_id) } else { None };
+            let response_version_id = if is_versioned { Some(version_id) } else { None };
 
-        let res = S3Response::new(CopyObjectOutput {
-            copy_object_result: Some(CopyObjectResult {
-                e_tag: model.etag.map(ETag::Strong),
-                last_modified: Some(chrono_to_timestamp(model.last_modified)),
+            let res = S3Response::new(CopyObjectOutput {
+                copy_object_result: Some(CopyObjectResult {
+                    e_tag: model.etag.map(ETag::Strong),
+                    last_modified: Some(chrono_to_timestamp(model.last_modified)),
+                    ..Default::default()
+                }),
+                version_id: response_version_id,
                 ..Default::default()
-            }),
-            version_id: response_version_id,
-            ..Default::default()
-        });
+            });
 
-        Ok(res)
+            Ok(res)
+        }
+        .await;
+
+        match result {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                let ids: Vec<String> = acquire_items.iter().map(|(id, _)| id.clone()).collect();
+                self.release_blobs(ids).await?;
+                Err(err)
+            }
+        }
     }
 
     /// Resolve the object a read (`GetObject` / `HeadObject`) addresses.
@@ -2794,6 +2809,75 @@ mod tests {
                 .await
                 .expect("a present key is not an error")
                 .is_some()
+        );
+    }
+
+    /// A failed copy releases the references it acquired on the source blobs.
+    ///
+    /// The copy acquires references before it writes the destination. A later
+    /// failure must release those references. Otherwise the source blobs keep
+    /// references no object owns.
+    ///
+    /// The test fails the versioning lookup after the acquire. It checks that
+    /// the source blob refcount stays the same.
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn a_failed_copy_releases_the_acquired_blob_references() {
+        let svc = test_service().await;
+        let blob_id = "copy-blob".to_string();
+        svc.repo
+            .create_bucket("b".to_string(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .acquire_blob_refs(&[(blob_id.clone(), 1)])
+            .await
+            .expect("acquire the source blob reference");
+        svc.repo
+            .cas_put_object(
+                "b".to_string(),
+                "src".to_string(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("src-etag".into()),
+                    content: serde_json::json!({
+                        "item": [{"id": blob_id.clone(), "offset": 0, "size": 1}]
+                    }),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::super::repo::PutCondition::None,
+            )
+            .await
+            .expect("seed the source object");
+
+        let before = svc
+            .repo
+            .blob_ref_count(&blob_id)
+            .await
+            .expect("read the refcount before the copy");
+        assert_eq!(before, 1, "the source object owns one reference");
+
+        // BucketRead does not affect object reads. The copy reaches the
+        // acquire before the versioning lookup fails.
+        break_versioning_lookup(&svc).await;
+
+        let err = svc
+            .copy_object_inner(copy_req("b", "dst", "src"))
+            .await
+            .expect_err("a failed versioning lookup must fail the copy");
+        assert_eq!(*err.code(), S3ErrorCode::InternalError);
+
+        let after = svc
+            .repo
+            .blob_ref_count(&blob_id)
+            .await
+            .expect("read the refcount after the copy");
+        assert_eq!(
+            after, before,
+            "the failed copy must not keep a new reference"
         );
     }
 
