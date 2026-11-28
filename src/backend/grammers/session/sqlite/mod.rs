@@ -377,9 +377,11 @@ impl Session for SqliteSession {
                             pts: Set(v.pts),
                         })
                         .collect::<Vec<_>>();
-                    entity::channel_state::Entity::insert_many(channel_states)
-                        .exec(&txn)
-                        .await?;
+                    if !channel_states.is_empty() {
+                        entity::channel_state::Entity::insert_many(channel_states)
+                            .exec(&txn)
+                            .await?;
+                    }
                 }
                 UpdateState::Primary { pts, date, seq } => {
                     let update_state = entity::update_state::Entity::find().one(&txn).await?;
@@ -481,6 +483,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn update_state_round_trips_and_merges() {
         let session = session().await;
+
+        session
+            .set_update_state(UpdateState::All(UpdatesState::default()))
+            .await
+            .expect("set empty");
+        assert!(
+            session
+                .updates_state()
+                .await
+                .expect("get empty")
+                .channels
+                .is_empty(),
+            "an empty channel set clears the stored channels"
+        );
 
         session
             .set_update_state(UpdateState::All(UpdatesState {
