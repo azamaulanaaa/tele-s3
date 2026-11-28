@@ -42,10 +42,10 @@ impl SqliteSession {
 
     /// Run a database future from a synchronous trait method.
     ///
-    /// A multi-thread runtime moves the work off the calling worker. A
-    /// current-thread runtime or a bare thread gets its own single-thread
-    /// runtime on a new thread. The code never blocks a runtime worker that
-    /// must poll the same future.
+    /// The session trait has synchronous methods. The service runs them on a
+    /// multi-thread runtime. The code moves each call off the worker thread
+    /// before it waits for the query. A current-thread runtime cannot service
+    /// the query while this thread waits, so the call fails with a clear error.
     fn run_blocking<F, T>(&self, future: F) -> Result<T, SessionStorageError>
     where
         F: Future<Output = Result<T, SessionStorageError>> + Send,
@@ -60,21 +60,9 @@ impl SqliteSession {
             {
                 tokio::task::block_in_place(|| handle.block_on(future))
             }
-            _ => std::thread::scope(|scope| {
-                scope
-                    .spawn(move || {
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()?;
-                        runtime.block_on(future)
-                    })
-                    .join()
-                    .map_err(|_| {
-                        SessionStorageError::IO(std::io::Error::other(
-                            "session database thread panicked",
-                        ))
-                    })?
-            }),
+            _ => Err(SessionStorageError::IO(std::io::Error::other(
+                "the SQLite session store needs a multi-thread Tokio runtime",
+            ))),
         }
     }
 }
@@ -481,7 +469,7 @@ mod tests {
         SqliteSession::init(db).await.expect("init")
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn home_dc_defaults_and_round_trips() {
         let session = session().await;
 
@@ -490,7 +478,7 @@ mod tests {
         assert_eq!(session.home_dc_id().expect("stored dc"), 4);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn update_state_round_trips_and_merges() {
         let session = session().await;
 
