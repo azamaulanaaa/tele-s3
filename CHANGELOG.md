@@ -9,14 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 #### Features
 - (**storage**) add an optional SQLite metadata backend. redb remains the default.
-- (**config**) add `database_backend`. It accepts `redb` or `sqlite` and reads from the CLI, `TELE_S3_DATABASE_BACKEND`, or TOML.
+- (**storage**) add an optional PostgreSQL metadata backend. It joins redb and SQLite as a third metadata store.
+- (**config**) add `database_backend`. It accepts `redb`, `sqlite`, `postgres`, or `postgresql` and reads from the CLI, `TELE_S3_DATABASE_BACKEND`, or TOML.
 - (**session**) store Telegram session state in the selected backend.
 - (**storage**) serialize SQLite writes with `BEGIN IMMEDIATE`, WAL journal mode, and a busy timeout. Concurrent writers wait for the write lock instead of failing.
+- (**storage**) serialize PostgreSQL object writes with a transaction-level advisory lock on `bucket/key`. The lock runs before the write condition is read.
+- (**storage**) store every `size` column as `BIGINT` on PostgreSQL. A 2 GiB object no longer overflows a signed 32-bit column. The public API keeps the `u32` bound.
 #### Changed
-- `database_path` names a metadata store file. The redb and SQLite files are separate stores. No data moves between them.
-- The default Cargo feature set includes `sqlite`. A `--no-default-features` build has only redb.
+- **Breaking:** `database_url` replaces `database_path` for every backend. For `redb` and `sqlite` the value is a filesystem path. For `postgres` it must start with `postgres://` or `postgresql://`. The setting reads from the CLI `--database-url`, `TELE_S3_DATABASE_URL`, or TOML. The old `database_path`, `--database-path`, and `TELE_S3_DATABASE_PATH` names are removed.
+- The redb file, the SQLite file, and the PostgreSQL database are separate stores. No data moves between them.
+- The default Cargo feature set includes `sqlite` and `postgres`. A `--no-default-features` build has only redb.
 #### Documentation
-- Document the backend setting and the separate stores.
+- Document the backend setting, `database_url`, and the separate stores.
 
 ## v0.9.0 - 2026-11-22
 #### Features

@@ -2,11 +2,11 @@
 
 S3-compatible gateway backed by Telegram — store S3 objects as Telegram messages.
 
-Built with [`s3s`](https://github.com/Nugine/s3s) (S3 service), [`grammers`](https://github.com/Lonami/grammers) (Telegram client), [`redb`](https://github.com/cberner/redb) and optional [`SQLite`](https://www.sqlite.org/) (metadata stores), and `tokio`/`hyper`.
+Built with [`s3s`](https://github.com/Nugine/s3s) (S3 service), [`grammers`](https://github.com/Lonami/grammers) (Telegram client), [`redb`](https://github.com/cberner/redb), optional [`SQLite`](https://www.sqlite.org/), and optional [`PostgreSQL`](https://www.postgresql.org/) (metadata stores), and `tokio`/`hyper`.
 
-> **Telegram as S3:** Each `PutObject`/`UploadPart` is written to Telegram via the `grammers` MTProto client (bot-token login, objects stored as message media); metadata (buckets, objects, versions, multipart state, blob ref-counts) lives in one redb file or one SQLite database. The `Memory` backend is available for tests and local dev.
+> **Telegram as S3:** Each `PutObject`/`UploadPart` is written to Telegram via the `grammers` MTProto client (bot-token login, objects stored as message media); metadata (buckets, objects, versions, multipart state, blob ref-counts) lives in one redb file, one SQLite file, or one PostgreSQL database. The `Memory` backend is available for tests and local dev.
 
-> **Two stores:** redb is the default backend. SQLite is opt-in. A `storage.redb` file and a SQLite file are separate stores. The service does not move data from one backend to the other. To change backends, start with an empty metadata file.
+> **Three stores:** redb is the default backend. SQLite and PostgreSQL are opt-in. A redb file, a SQLite file, and a PostgreSQL database are separate stores. The service does not move data from one backend to the other. To change backends, start with an empty metadata store.
 
 ## Features
 
@@ -24,7 +24,7 @@ Built with [`s3s`](https://github.com/Nugine/s3s) (S3 service), [`grammers`](htt
 - **Chunk size** — the Telegram backend splits each write into 512 KiB chunks before upload.
 - **Plain HTTP** — the server speaks plain HTTP. It has no in-process TLS. Terminate TLS at a reverse proxy.
 - **ACL stubs** — the ACL operations return canned values and enforce nothing. Authentication is a single access-key/secret-key pair.
-- **One process per database** — the metadata and the Telegram session live in one redb file or one SQLite database. Run one process for each database file.
+- **One process per database** — the metadata and the Telegram session live in one redb file, one SQLite file, or one PostgreSQL database. Run one process for each store.
 - **Start-up reconciliation** — it looks back at most 500 messages (`src/backend/grammers/mod.rs:87`). A publish older than that window may leave bytes in the Telegram chat. An operator must delete those bytes by hand.
 - **Copy source** — a copy from an access point or an outpost returns `NotImplemented` (`src/s3/objects.rs:442`, `src/s3/multipart.rs:590`).
 
@@ -48,8 +48,8 @@ api_hash = "your_api_hash_here"
 bot_token = "1234567890:AAHfiqksKZ8WmR2zSjiQ7_v4TMAKdiHm9T0"
 # Destination chat/channel/peer objects are sent to (resolved via `resolve_username`, `send_message` to this peer).
 username = "your_storage_channel_username"
-database_path = "storage.redb"
-database_backend = "redb" # or "sqlite"
+database_url = "storage.redb" # a path for redb and sqlite, a URL for postgres
+database_backend = "redb" # or "sqlite" or "postgres"
 listen_port = 8000
 auth_access_key = "YOUR_ACCESS_KEY"
 auth_secret_key = "YOUR_SECRET_KEY"
@@ -75,7 +75,7 @@ docker build -f .github/Dockerfile --build-arg BINARY_NAME=tele-s3 -t tele-s3 .
 rm tele-s3
 ```
 
-Run. The process needs a writable data directory for the metadata store. The image uses `/data` as the working directory. Create a host directory owned by UID/GID 65532. Mount the config read-only and point `--database-path` into the data directory:
+Run. The process needs a writable data directory for the metadata store. The image uses `/data` as the working directory. Create a host directory owned by UID/GID 65532. Mount the config read-only and point `--database-url` into the data directory:
 
 ```bash
 mkdir -p ./data
@@ -83,7 +83,16 @@ sudo chown 65532:65532 ./data
 docker run -p 8000:8000 \
   -v "$PWD/config.toml:/config.toml:ro" \
   -v "$PWD/data:/data" \
-  tele-s3 --config /config.toml --database-path /data/storage.redb
+  tele-s3 --config /config.toml --database-url /data/storage.redb
+```
+
+For PostgreSQL, pass a connection URL instead of a path:
+
+```bash
+docker run -p 8000:8000 \
+  -v "$PWD/config.toml:/config.toml:ro" \
+  tele-s3 --config /config.toml --database-backend postgres \
+  --database-url 'postgres://tele_s3@db.internal/tele_s3'
 ```
 
 ## Usage
@@ -183,8 +192,8 @@ A required setting must come from a source. Start-up fails when no source gives 
 | Telegram API hash | `api_hash` | `--api-hash` | `TELE_S3_API_HASH` | required |
 | Bot token | `bot_token` | `--bot-token` | `TELE_S3_BOT_TOKEN` | required |
 | Storage chat username | `username` | `--username` | `TELE_S3_USERNAME` | required |
-| Metadata store path | `database_path` | `--database-path` | `TELE_S3_DATABASE_PATH` | required |
-| Metadata backend (`redb` or `sqlite`) | `database_backend` | `--database-backend` | `TELE_S3_DATABASE_BACKEND` | `redb` |
+| Metadata store location | `database_url` | `--database-url` | `TELE_S3_DATABASE_URL` | required |
+| Metadata backend (`redb`, `sqlite`, or `postgres`) | `database_backend` | `--database-backend` | `TELE_S3_DATABASE_BACKEND` | `redb` |
 | Listen port | `listen_port` | `--listen-port` | `TELE_S3_LISTEN_PORT` | required |
 | S3 access key | `auth_access_key` | `--auth-access-key` | `TELE_S3_AUTH_ACCESS_KEY` | required |
 | S3 secret key | `auth_secret_key` | `--auth-secret-key` | `TELE_S3_AUTH_SECRET_KEY` | required |
@@ -199,7 +208,9 @@ A required setting must come from a source. Start-up fails when no source gives 
 
 A bad environment value is not fatal. The code logs a warning. The warning names the variable and falls through to the next source. A bad CLI value is a usage error. A bad TOML value stops start-up. A blank environment value counts as unset.
 
-`database_backend` is the exception. An unknown value is a fatal error in every source. A fallback would open a different database file. `sqlite` also needs a build with the `sqlite` cargo feature. The default build has it. A `--no-default-features` build has only redb and refuses `database_backend = "sqlite"` at start-up.
+`database_backend` is the exception. An unknown value is a fatal error in every source. A fallback would open a different database file. `sqlite` and `postgres` also need a build with their cargo feature. The default build has both. A `--no-default-features` build has only redb and refuses `database_backend = "sqlite"` or `database_backend = "postgres"` at start-up with an error that names the missing feature. `postgres` and `postgresql` are the same value. The parser ignores case and surrounding whitespace.
+
+`database_url` depends on the backend. For `redb` and `sqlite` it is a filesystem path. A value that contains `://` is an error, and the message names the backend. For `postgres` it must start with `postgres://` or `postgresql://`. A bare path is an error. The code checks the value after it resolves every source.
 
 `log_format` accepts `text` and `json`. The parser ignores case and surrounding whitespace.
 
@@ -219,7 +230,7 @@ cargo run -- \
   --api-hash your_api_hash_here \
   --bot-token '1234567890:AAHfiqksKZ8WmR2zSjiQ7_v4TMAKdiHm9T0' \
   --username your_username \
-  --database-path storage.redb \
+  --database-url storage.redb \
   --listen-port 8000 \
   --auth-access-key YOUR_ACCESS_KEY \
   --auth-secret-key YOUR_SECRET_KEY
@@ -232,7 +243,7 @@ export TELE_S3_API_ID=1234567
 export TELE_S3_API_HASH=your_api_hash_here
 export TELE_S3_BOT_TOKEN='1234567890:AAHfiqksKZ8WmR2zSjiQ7_v4TMAKdiHm9T0'
 export TELE_S3_USERNAME=your_username
-export TELE_S3_DATABASE_PATH=storage.redb
+export TELE_S3_DATABASE_URL=storage.redb
 export TELE_S3_LISTEN_PORT=8000
 export TELE_S3_AUTH_ACCESS_KEY=YOUR_ACCESS_KEY
 export TELE_S3_AUTH_SECRET_KEY=YOUR_SECRET_KEY
@@ -272,7 +283,7 @@ TELE_S3_OTLP_ENDPOINT=http://collector:4318/v1/traces cargo run -- --config conf
 
 ### Admin endpoints
 
-Three JSON endpoints share the S3 listener and are answered before any request reaches the S3 handlers. They are **unauthenticated** — a probe that has to sign a request is a probe that stops working when the signature expires — so they publish no credential material: no access key, secret key, `api_hash`, `bot_token` or `database_path`, and no error message that might quote one.
+Three JSON endpoints share the S3 listener and are answered before any request reaches the S3 handlers. They are **unauthenticated** — a probe that has to sign a request is a probe that stops working when the signature expires — so they publish no credential material: no access key, secret key, `api_hash`, `bot_token` or `database_url`, and no error message that might quote one.
 
 | Path | Answers |
 |------|---------|
@@ -295,7 +306,7 @@ curl -s localhost:8000/.tele-s3/introspect # {"status":"ok","version":"0.8.0","l
 Client (aws-cli/sdk, curl) -> hyper -> S3ServiceBuilder{ TeleS3<Grammers>, SimpleAuth } -> TeleS3 (S3 trait)
                                                                                     |
                                                                                     v
-                                                                      Repository (redb or SQLite store)
+                                                                      Repository (redb or SQL store)
                                                                     buckets / objects (versioned) / blobs (ref-count) / multipart uploads
                                                                                     |
                                                                                     v
@@ -315,9 +326,11 @@ cargo test --test presigned -- --nocapture # presigned generation only (no endpo
 
 `tests/config.rs` provides a `config::<N,M>()` helper that spins an in-memory `TeleS3<Memory<N,M>>` + `s3s_aws::Client` for integration tests — no real Telegram or network needed. Each test gets its own isolated in-memory metadata store.
 
-The redb store is synchronous. Repository methods remain `async` and run redb work through `tokio::task::spawn_blocking`. The code never holds a redb transaction across an `.await`. The SQLite backend uses SeaORM and its own connection pool. It sets WAL journal mode, `synchronous=NORMAL`, a 10-second busy timeout, and 16 connections. Every SQLite write starts with `BEGIN IMMEDIATE`, so writers queue for the write lock and do not fail with `SQLITE_BUSY`. `src/s3/repo/parity.rs` runs the same public repository operations against both backends, including concurrent write tests.
+The redb store is synchronous. Repository methods remain `async` and run redb work through `tokio::task::spawn_blocking`. The code never holds a redb transaction across an `.await`. The SQL backends use SeaORM and a 16-connection pool. SQLite also sets WAL journal mode, `synchronous=NORMAL`, and a 10-second busy timeout. Every SQLite write starts with `BEGIN IMMEDIATE`, so writers queue for the write lock and do not fail with `SQLITE_BUSY`. PostgreSQL has no `BEGIN IMMEDIATE`, so every object write takes a transaction-level advisory lock on `bucket/key` before it reads the write condition. Two writers for the same key then run one at a time, and unrelated keys still run in parallel. `src/s3/repo/parity.rs` runs the same public repository operations against redb and SQLite, including concurrent write tests. Runtime PostgreSQL is not tested; the PostgreSQL schema is checked by a unit test that renders the DDL.
 
-The default build includes SQLite. `cargo build --no-default-features` builds a redb-only binary. In that build, `database_backend = "sqlite"` fails at start-up and names the missing feature.
+The `size` columns are `BIGINT` on PostgreSQL. The public row types and `checked_size` keep the `u32` bound, and the SQL entity boundary converts with a checked conversion.
+
+The default build includes SQLite and PostgreSQL. `cargo build --no-default-features` builds a redb-only binary. In that build, `database_backend = "sqlite"` and `database_backend = "postgres"` fail at start-up and name the missing feature. Cargo cannot select a dependency's features per owning feature, so a `sqlite`-only or `postgres`-only build still compiles both SQL drivers.
 
 ## License
 
