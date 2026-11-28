@@ -826,6 +826,36 @@ impl<B: Backend> TeleS3<B> {
         Ok(res)
     }
 
+    /// Read the blob ids of the row a permanent delete will remove.
+    ///
+    /// The code parses the row before the delete. A parse failure keeps the
+    /// row and its blob references. The caller reports that failure for the
+    /// key and skips the delete. A missing row has no ids. S3 treats that
+    /// delete as idempotent.
+    async fn blob_ids_for_permanent_delete(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+    ) -> S3Result<Vec<String>> {
+        let target = version_id.unwrap_or("null");
+        let row = match self.repo.get_object_version(bucket, key, target).await {
+            Ok(row) => row,
+            Err(err) if *err.code() == S3ErrorCode::NoSuchKey => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        if row.is_delete_marker {
+            return Ok(Vec::new());
+        }
+        let metadata: Metadata = serde_json::from_value(row.content.clone()).map_err(|err| {
+            tracing::warn!(error.message = %err, "The server cannot parse the stored object metadata");
+            S3Error::internal_error(std::io::Error::other(
+                "The server cannot parse the stored object metadata",
+            ))
+        })?;
+        Ok(metadata.item.into_iter().map(|item| item.id).collect())
+    }
+
     pub(crate) async fn delete_objects_inner(
         &self,
         req: S3Request<DeleteObjectsInput>,
@@ -853,17 +883,28 @@ impl<B: Backend> TeleS3<B> {
         for obj in req.input.delete.objects.clone() {
             let vid = obj.version_id.clone();
             if is_versioned {
+                let blob_ids = if vid.is_some() {
+                    match self
+                        .blob_ids_for_permanent_delete(&req.input.bucket, &obj.key, vid.as_deref())
+                        .await
+                    {
+                        Ok(ids) => ids,
+                        Err(err) => {
+                            errors.push(delete_key_error(obj.key.clone(), vid.clone(), &err));
+                            continue;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 match self
                     .repo
                     .delete_object_versioned(&req.input.bucket, &obj.key, vid.as_deref())
                     .await
                 {
                     Ok((Some(m), is_marker)) => {
-                        if !m.is_delete_marker
-                            && !is_marker
-                            && let Ok(md) = serde_json::from_value::<Metadata>(m.content.clone())
-                        {
-                            all_blob_ids.extend(md.item.into_iter().map(|v| v.id));
+                        if !m.is_delete_marker && !is_marker {
+                            all_blob_ids.extend(blob_ids);
                         }
                         deleted_objects.push(DeletedObject {
                             key: Some(m.id.clone()),
@@ -897,15 +938,23 @@ impl<B: Backend> TeleS3<B> {
                 // Non-versioned: pass a versionId through to the repo, where it
                 // addresses the "null" version on match and is an idempotent
                 // NoSuchKey otherwise. Never silently skip the delete.
+                let blob_ids = match self
+                    .blob_ids_for_permanent_delete(&req.input.bucket, &obj.key, vid.as_deref())
+                    .await
+                {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        errors.push(delete_key_error(obj.key.clone(), vid.clone(), &err));
+                        continue;
+                    }
+                };
                 match self
                     .repo
                     .delete_object_versioned(&req.input.bucket, &obj.key, vid.as_deref())
                     .await
                 {
                     Ok((Some(m), _)) => {
-                        if let Ok(md) = serde_json::from_value::<Metadata>(m.content.clone()) {
-                            all_blob_ids.extend(md.item.into_iter().map(|v| v.id));
-                        }
+                        all_blob_ids.extend(blob_ids);
                         deleted_objects.push(DeletedObject {
                             key: Some(m.id.clone()),
                             version_id: None,
@@ -2074,6 +2123,162 @@ mod tests {
             .await
             .expect("unversioned head must succeed");
         assert_eq!(res.output.version_id, None);
+    }
+
+    /// Bulk delete reports corrupt metadata. The delete skips that row. The delete still removes valid keys.
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn bulk_delete_reports_corrupt_metadata_and_keeps_blob_reference() {
+        let store = MetadataStore::in_memory().expect("store");
+        let svc: TeleS3<Memory<8, 8>> = TeleS3::init(Memory::default(), store).await.expect("init");
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        for key in ["bad", "good"] {
+            svc.put_object_inner(put_body_req("b", key, Some(1), b"a".to_vec()))
+                .await
+                .expect("put object");
+        }
+
+        let bad_row = svc.repo.get_object("b", "bad").await.expect("bad row");
+        let bad_metadata: Metadata =
+            serde_json::from_value(bad_row.content.clone()).expect("valid metadata");
+        let bad_blob_id = bad_metadata.item[0].id.clone();
+        let good_row = svc.repo.get_object("b", "good").await.expect("good row");
+        let good_metadata: Metadata =
+            serde_json::from_value(good_row.content.clone()).expect("valid metadata");
+        let good_blob_id = good_metadata.item[0].id.clone();
+
+        svc.repo
+            .upsert_object(
+                "b".into(),
+                "bad".into(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: bad_row.etag.clone(),
+                    content: serde_json::json!({"item": "not a list"}),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+            )
+            .await
+            .expect("corrupt metadata");
+
+        let res = svc
+            .delete_objects_inner(delete_objects_req("b", vec!["bad", "good"]))
+            .await
+            .expect("bulk delete");
+
+        let errors = res.output.errors.unwrap_or_default();
+        assert_eq!(errors.len(), 1, "one error for the corrupt key: {errors:?}");
+        assert_eq!(errors[0].key.as_deref(), Some("bad"));
+        assert_eq!(errors[0].code.as_deref(), Some("InternalError"));
+        let deleted = res.output.deleted.unwrap_or_default();
+        assert_eq!(deleted.len(), 1, "the valid key is deleted: {deleted:?}");
+        assert_eq!(deleted[0].key.as_deref(), Some("good"));
+        assert_eq!(
+            svc.repo
+                .blob_ref_count(&bad_blob_id)
+                .await
+                .expect("ref count"),
+            1,
+            "the corrupt object keeps its blob reference"
+        );
+        assert_eq!(
+            svc.repo
+                .blob_ref_count(&good_blob_id)
+                .await
+                .expect("ref count"),
+            0,
+            "the valid object releases its blob reference"
+        );
+        let stored = svc
+            .repo
+            .get_object("b", "bad")
+            .await
+            .expect("the corrupt row stays stored");
+        assert_eq!(stored.content, serde_json::json!({"item": "not a list"}));
+    }
+
+    /// Bulk delete reports corrupt metadata on a version. The version stays stored.
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn bulk_delete_reports_corrupt_metadata_on_a_version() {
+        let svc = test_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        svc.put_object_inner(put_body_req("b", "k", Some(1), b"a".to_vec()))
+            .await
+            .expect("put object");
+
+        let version_id = svc
+            .repo
+            .latest_version_id("b", "k")
+            .await
+            .expect("version lookup")
+            .expect("version id");
+        let row = svc
+            .repo
+            .get_object_version("b", "k", &version_id)
+            .await
+            .expect("original row");
+        let metadata: Metadata =
+            serde_json::from_value(row.content.clone()).expect("valid metadata");
+        let blob_id = metadata.item[0].id.clone();
+
+        let corrupt_version = svc
+            .repo
+            .upsert_object(
+                "b".into(),
+                "k".into(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: row.etag.clone(),
+                    content: serde_json::json!({"item": 7}),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+            )
+            .await
+            .expect("corrupt metadata");
+
+        let mut req = delete_objects_req("b", vec!["k"]);
+        req.input.delete.objects[0].version_id = Some(corrupt_version.clone());
+
+        let res = svc.delete_objects_inner(req).await.expect("bulk delete");
+        let errors = res.output.errors.unwrap_or_default();
+        assert_eq!(
+            errors.len(),
+            1,
+            "one error for the corrupt version: {errors:?}"
+        );
+        assert_eq!(errors[0].key.as_deref(), Some("k"));
+        assert_eq!(
+            errors[0].version_id.as_deref(),
+            Some(corrupt_version.as_str())
+        );
+        assert_eq!(errors[0].code.as_deref(), Some("InternalError"));
+        assert!(res.output.deleted.unwrap_or_default().is_empty());
+        assert_eq!(
+            svc.repo.blob_ref_count(&blob_id).await.expect("ref count"),
+            1,
+            "the version keeps its blob reference"
+        );
+        svc.repo
+            .get_object_version("b", "k", &corrupt_version)
+            .await
+            .expect("the corrupt version stays stored");
     }
 
     /// Seed a versioned bucket with one version per key.
