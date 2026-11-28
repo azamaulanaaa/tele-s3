@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - - -
+## Unreleased
+#### Features
+- (**storage**) add an optional SQLite metadata backend. redb remains the default.
+- (**config**) add `database_backend`. It accepts `redb` or `sqlite` and reads from the CLI, `TELE_S3_DATABASE_BACKEND`, or TOML.
+- (**session**) store Telegram session state in the selected backend.
+#### Changed
+- `database_path` names a metadata store file. The redb and SQLite files are separate stores. No data moves between them.
+- The default Cargo feature set includes `sqlite`. A `--no-default-features` build has only redb.
+#### Documentation
+- Document the backend setting and the separate stores.
+
 ## v0.9.0 - 2026-11-22
 #### Features
 - (**ci**) port the init Rust CI infrastructure - (e9d910b) - Aza Maulana

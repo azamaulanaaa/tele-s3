@@ -2,11 +2,11 @@
 
 S3-compatible gateway backed by Telegram — store S3 objects as Telegram messages.
 
-Built with [`s3s`](https://github.com/Nugine/s3s) (S3 service), [`grammers`](https://github.com/Lonami/grammers) (Telegram client), [`redb`](https://github.com/cberner/redb) (embedded metadata store), and `tokio`/`hyper`.
+Built with [`s3s`](https://github.com/Nugine/s3s) (S3 service), [`grammers`](https://github.com/Lonami/grammers) (Telegram client), [`redb`](https://github.com/cberner/redb) and optional [`SQLite`](https://www.sqlite.org/) (metadata stores), and `tokio`/`hyper`.
 
-> **Telegram as S3:** Each `PutObject`/`UploadPart` is written to Telegram via the `grammers` MTProto client (bot-token login, objects stored as message media); metadata (buckets, objects, versions, multipart state, blob ref-counts) lives in one redb file. The `Memory` backend is available for tests and local dev.
+> **Telegram as S3:** Each `PutObject`/`UploadPart` is written to Telegram via the `grammers` MTProto client (bot-token login, objects stored as message media); metadata (buckets, objects, versions, multipart state, blob ref-counts) lives in one redb file or one SQLite database. The `Memory` backend is available for tests and local dev.
 
-> **Clean cut:** This release replaces SQLite and SeaORM with redb. An existing `storage.db` file is ignored. The service does not read or import SQLite data.
+> **Two stores:** redb is the default backend. SQLite is opt-in. A `storage.redb` file and a SQLite file are separate stores. The service does not move data from one backend to the other. To change backends, start with an empty metadata file.
 
 ## Features
 
@@ -24,7 +24,7 @@ Built with [`s3s`](https://github.com/Nugine/s3s) (S3 service), [`grammers`](htt
 - **Chunk size** — the Telegram backend splits each write into 512 KiB chunks before upload.
 - **Plain HTTP** — the server speaks plain HTTP. It has no in-process TLS. Terminate TLS at a reverse proxy.
 - **ACL stubs** — the ACL operations return canned values and enforce nothing. Authentication is a single access-key/secret-key pair.
-- **One process per database** — the metadata and the Telegram session live in one redb file. Run one process for each database file.
+- **One process per database** — the metadata and the Telegram session live in one redb file or one SQLite database. Run one process for each database file.
 - **Start-up reconciliation** — it looks back at most 500 messages (`src/backend/grammers/mod.rs:87`). A publish older than that window may leave bytes in the Telegram chat. An operator must delete those bytes by hand.
 - **Copy source** — a copy from an access point or an outpost returns `NotImplemented` (`src/s3/objects.rs:442`, `src/s3/multipart.rs:590`).
 
@@ -49,6 +49,7 @@ bot_token = "1234567890:AAHfiqksKZ8WmR2zSjiQ7_v4TMAKdiHm9T0"
 # Destination chat/channel/peer objects are sent to (resolved via `resolve_username`, `send_message` to this peer).
 username = "your_storage_channel_username"
 database_path = "storage.redb"
+database_backend = "redb" # or "sqlite"
 listen_port = 8000
 auth_access_key = "YOUR_ACCESS_KEY"
 auth_secret_key = "YOUR_SECRET_KEY"
@@ -74,7 +75,7 @@ docker build -f .github/Dockerfile --build-arg BINARY_NAME=tele-s3 -t tele-s3 .
 rm tele-s3
 ```
 
-Run. The process needs a writable data directory for the redb store. The image uses `/data` as the working directory. Create a host directory owned by UID/GID 65532. Mount the config read-only and point `--database-path` into the data directory:
+Run. The process needs a writable data directory for the metadata store. The image uses `/data` as the working directory. Create a host directory owned by UID/GID 65532. Mount the config read-only and point `--database-path` into the data directory:
 
 ```bash
 mkdir -p ./data
@@ -182,7 +183,8 @@ A required setting must come from a source. Start-up fails when no source gives 
 | Telegram API hash | `api_hash` | `--api-hash` | `TELE_S3_API_HASH` | required |
 | Bot token | `bot_token` | `--bot-token` | `TELE_S3_BOT_TOKEN` | required |
 | Storage chat username | `username` | `--username` | `TELE_S3_USERNAME` | required |
-| redb metadata path | `database_path` | `--database-path` | `TELE_S3_DATABASE_PATH` | required |
+| Metadata store path | `database_path` | `--database-path` | `TELE_S3_DATABASE_PATH` | required |
+| Metadata backend (`redb` or `sqlite`) | `database_backend` | `--database-backend` | `TELE_S3_DATABASE_BACKEND` | `redb` |
 | Listen port | `listen_port` | `--listen-port` | `TELE_S3_LISTEN_PORT` | required |
 | S3 access key | `auth_access_key` | `--auth-access-key` | `TELE_S3_AUTH_ACCESS_KEY` | required |
 | S3 secret key | `auth_secret_key` | `--auth-secret-key` | `TELE_S3_AUTH_SECRET_KEY` | required |
@@ -196,6 +198,8 @@ A required setting must come from a source. Start-up fails when no source gives 
 | OTLP sample ratio | `otlp_sample_ratio` | `--otlp-sample-ratio` | `TELE_S3_OTLP_SAMPLE_RATIO` | `1.0` |
 
 A bad environment value is not fatal. The code logs a warning. The warning names the variable and falls through to the next source. A bad CLI value is a usage error. A bad TOML value stops start-up. A blank environment value counts as unset.
+
+`database_backend` is the exception. An unknown value is a fatal error in every source. A fallback would open a different database file. `sqlite` also needs a build with the `sqlite` cargo feature. The default build has it. A `--no-default-features` build has only redb and refuses `database_backend = "sqlite"` at start-up.
 
 `log_format` accepts `text` and `json`. The parser ignores case and surrounding whitespace.
 
@@ -291,7 +295,7 @@ curl -s localhost:8000/.tele-s3/introspect # {"status":"ok","version":"0.8.0","l
 Client (aws-cli/sdk, curl) -> hyper -> S3ServiceBuilder{ TeleS3<Grammers>, SimpleAuth } -> TeleS3 (S3 trait)
                                                                                     |
                                                                                     v
-                                                                          Repository (redb store)
+                                                                      Repository (redb or SQLite store)
                                                                     buckets / objects (versioned) / blobs (ref-count) / multipart uploads
                                                                                     |
                                                                                     v
@@ -309,9 +313,11 @@ cargo test --all-targets --all-features --locked # 199 lib + 14 main + 36 aws + 
 cargo test --test presigned -- --nocapture # presigned generation only (no endpoint)
 ```
 
-`tests/config.rs` provides a `config::<N,M>()` helper that spins an in-memory `TeleS3<Memory<N,M>>` + `s3s_aws::Client` for integration tests — no real Telegram or network needed. Each test gets its own isolated in-memory redb store.
+`tests/config.rs` provides a `config::<N,M>()` helper that spins an in-memory `TeleS3<Memory<N,M>>` + `s3s_aws::Client` for integration tests — no real Telegram or network needed. Each test gets its own isolated in-memory metadata store.
 
-The store is synchronous. Repository methods remain `async` and run redb work through `tokio::task::spawn_blocking`. The code never holds a redb transaction across an `.await`.
+The redb store is synchronous. Repository methods remain `async` and run redb work through `tokio::task::spawn_blocking`. The code never holds a redb transaction across an `.await`. The SQLite backend uses SeaORM and its own connection pool. `src/s3/repo/parity.rs` runs the same public repository operations against both backends.
+
+The default build includes SQLite. `cargo build --no-default-features` builds a redb-only binary. In that build, `database_backend = "sqlite"` fails at start-up and names the missing feature.
 
 ## License
 
