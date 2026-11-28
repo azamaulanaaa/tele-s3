@@ -90,7 +90,6 @@ digest = "0.10.7"
 http = "1"
 hex = "0.4.3"
 base64 = "0.22.1"
-ran = "2.0.1"
 
 # The profile that 'dist' will build with
 [profile.dist]
