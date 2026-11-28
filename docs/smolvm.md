@@ -630,10 +630,18 @@ server implementation.
 `smol/init.sh` holds every provisioning step. The local pack build and
 the remote run both use this one script. The script installs the
 packages with apt-get. It installs mise from mise.run. It runs
-`mise install` in `/workspace`. It trusts `/workspace` in git. It adds
-the mise shims to the login shell PATH and links them into
-`/usr/local/bin`. It prints an `error:` line and exits non-zero when a
-step fails.
+`mise install` in `/workspace`. It trusts `/workspace` in git. It writes
+`MISE_DATA_DIR` and the shim directory on `PATH` to
+`/etc/profile.d/mise.sh` and links the shims into `/usr/local/bin`.
+
+A shim reads `MISE_DATA_DIR` to find its tool, so a profile that sets
+only `PATH` makes each shim fail as invalid. Init stops with an `error:`
+line when a step fails. It also stops when `mise ls --missing` reports a
+tool. It stops when the shim directory is empty, a shim is dangling, or
+a link does not run. Init ends with `sync`. The client stops the machine
+to publish the cache base, and data that is still in the page cache is
+lost. A published base with zero-filled files made `markdownlint-cli2`
+fail with `ERR_INVALID_PACKAGE_CONFIG`.
 
 The script is cache-aware. On a remote machine with a cache disk, the
 apt archives, the mise download cache, the mise data, and the mise
@@ -711,9 +719,13 @@ a property of the local pack machine.
 5. Runs `mise cache clear` to remove the download cache from the
     pack. The installed tools are not removed.
 6. Adds `safe.directory /workspace` to the root git configuration.
-7. Adds the mise shims to the login shell PATH through
-    `/etc/profile.d/mise.sh`. It also links the shims into
-    `/usr/local/bin` so non-login shells find the tools.
+7. Writes `MISE_DATA_DIR` and the shim directory on `PATH` to
+    `/etc/profile.d/mise.sh` for login shells. A shim reads
+    `MISE_DATA_DIR` to find its tool. It links the shims into
+    `/usr/local/bin`. Init stops when `mise ls --missing` reports a
+    tool, when a shim is dangling, or when a link does not run. It ends
+    with `sync`, so every write is on the disk before the machine
+    stops.
 8. Stops the machine.
 9. Runs `smolvm pack create --from-vm <name> --cpus <cpus> --mem <mem>
     -o .cache/smolvm/ci-<key>`. The `<cpus>` and `<mem>` values come
@@ -1173,8 +1185,11 @@ Check these points on your smolvm version.
     memory at the same values on purpose. Caps are not reservations.
     Whether the `[artifact]` table is honored for `--from-vm` packs is
     not confirmed.
-5. The mise shims are added to `/etc/profile.d/mise.sh` for login
-    shells and linked into `/usr/local/bin` for other shells. The
+5. `/etc/profile.d/mise.sh` exports `MISE_DATA_DIR` and puts the shim
+    directory on `PATH` for login shells. A shim reads `MISE_DATA_DIR`
+    to find its tool. A profile with only `PATH` makes each shim fail
+    as invalid. Init stops when a tool is missing or a shim is
+    dangling. The shims are also linked into `/usr/local/bin`. The
     checks pass inside the guest, so the tools resolve on `bash -lc`,
     which sources `/etc/profile`.
 6. `/dev/kvm` exists and is readable is used as the Linux KVM check.
