@@ -1,0 +1,743 @@
+//! Cross-backend parity tests.
+//!
+//! Every scenario runs against an in-memory redb store and an in-memory SQLite
+//! store. Both must return the same result for the same public calls.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, missing_docs)]
+
+use chrono::{Duration, Utc};
+use s3s::{S3ErrorCode, S3Result};
+
+use super::{
+    MultipartCompletion, MultipartUploadStateUpdate, ObjectWrite, PutCondition, Repository,
+};
+use crate::storage::MetadataStore;
+
+/// The two repositories under test.
+async fn backends() -> [(&'static str, Repository); 2] {
+    let redb = Repository::init(MetadataStore::in_memory().expect("redb store"))
+        .await
+        .expect("redb repository");
+    let sqlite = Repository::init(
+        MetadataStore::in_memory_sqlite()
+            .await
+            .expect("SQLite store"),
+    )
+    .await
+    .expect("SQLite repository");
+
+    [("redb", redb), ("sqlite", sqlite)]
+}
+
+fn write(etag: &str) -> ObjectWrite {
+    ObjectWrite {
+        size: 1,
+        content_type: Some("text/plain".into()),
+        etag: Some(etag.into()),
+        content: serde_json::json!({"item": []}),
+        user_metadata: serde_json::json!({"a": "1"}),
+        checksums: serde_json::json!({}),
+        tags: serde_json::json!([]),
+    }
+}
+
+fn content_for(blob_id: &str) -> serde_json::Value {
+    serde_json::json!({"item": [{"id": blob_id, "offset": 0, "size": 1}]})
+}
+
+/// Assert that a result failed with `code`.
+fn assert_code<T: std::fmt::Debug>(result: S3Result<T>, code: S3ErrorCode, backend: &str) {
+    match result {
+        Ok(value) => panic!("{backend}: expected {code:?}, got {value:?}"),
+        Err(err) => assert_eq!(*err.code(), code, "{backend}: {err:?}"),
+    }
+}
+
+#[tokio::test]
+async fn buckets_match_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), Some("us-east-1".into()))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: create bucket: {e:?}"));
+
+        assert!(repo.bucket_exists("b").await.expect("exists"));
+        assert!(!repo.bucket_exists("missing").await.expect("missing"));
+
+        let buckets = repo.list_buckets().await.expect("list buckets");
+        assert_eq!(buckets.len(), 1, "{name}");
+        assert_eq!(buckets[0].id, "b", "{name}");
+        assert_eq!(buckets[0].region.as_deref(), Some("us-east-1"), "{name}");
+
+        repo.put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        assert_eq!(
+            repo.get_bucket_versioning("b")
+                .await
+                .expect("versioning")
+                .as_deref(),
+            Some("Enabled"),
+            "{name}"
+        );
+
+        assert_code(
+            repo.create_bucket("b".into(), None).await,
+            S3ErrorCode::BucketAlreadyExists,
+            name,
+        );
+
+        repo.cas_put_object("b".into(), "k".into(), write("e1"), PutCondition::None)
+            .await
+            .expect("put object");
+        assert_eq!(
+            repo.get_bucket_object_count("b").await.expect("count"),
+            1,
+            "{name}"
+        );
+
+        repo.delete_bucket("b").await.expect("delete bucket");
+        assert!(!repo.bucket_exists("b").await.expect("deleted"));
+    }
+}
+
+#[tokio::test]
+async fn objects_and_listings_match_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+
+        for key in ["a", "a/x", "a/y", "b"] {
+            repo.cas_put_object(
+                "b".into(),
+                key.into(),
+                ObjectWrite {
+                    size: 7,
+                    content_type: None,
+                    etag: Some(format!("etag-{key}")),
+                    content: serde_json::json!({"item": []}),
+                    user_metadata: serde_json::json!({"a": "1"}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                PutCondition::None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name}: put {key}: {e:?}"));
+        }
+
+        let rows = repo
+            .list_objects("b", None, None, None, 1000)
+            .await
+            .expect("list");
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a", "a/x", "a/y", "b"],
+            "{name}"
+        );
+        assert!(rows.iter().all(|r| r.size == 7), "{name}");
+
+        let rows = repo
+            .list_objects("b", Some("a/".into()), None, None, 1000)
+            .await
+            .expect("list prefix");
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a/x", "a/y"],
+            "{name}"
+        );
+
+        let rows = repo
+            .list_objects("b", Some("a/".into()), Some("/".into()), None, 1000)
+            .await
+            .expect("list delimiter under a prefix");
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a/x", "a/y"],
+            "{name}: no further delimiter under the prefix"
+        );
+
+        let rows = repo
+            .list_objects("b", None, Some("/".into()), None, 1000)
+            .await
+            .expect("list delimiter");
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a", "a/x", "b"],
+            "{name}: one row per common prefix"
+        );
+
+        let rows = repo
+            .list_objects("b", None, None, Some("a".into()), 1000)
+            .await
+            .expect("list marker");
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a/x", "a/y", "b"],
+            "{name}"
+        );
+
+        let rows = repo
+            .list_objects("b", None, None, None, 2)
+            .await
+            .expect("bounded page");
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a", "a/x"],
+            "{name}"
+        );
+
+        let object = repo.get_object("b", "a/x").await.expect("get object");
+        assert_eq!(object.id, "a/x", "{name}");
+        assert_eq!(object.etag.as_deref(), Some("etag-a/x"), "{name}");
+        assert_eq!(object.user_metadata["a"], "1", "{name}");
+        assert!(repo.object_exists("b", "a/x").await.expect("exists"));
+        assert!(!repo.object_exists("b", "nope").await.expect("missing"));
+
+        let (versions, markers) = repo
+            .list_object_versions("b", None, None, None, None, Some(10))
+            .await
+            .expect("list versions");
+        assert!(markers.is_empty(), "{name}");
+        assert_eq!(
+            versions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a", "a/x", "a/y", "b"],
+            "{name}"
+        );
+        assert_eq!(versions.iter().filter(|r| r.is_latest).count(), 4, "{name}");
+
+        assert_code(
+            repo.get_object("b", "nope").await,
+            S3ErrorCode::NoSuchKey,
+            name,
+        );
+    }
+}
+
+#[tokio::test]
+async fn prefix_unicode_keys_match_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        let tricky = "a/\u{10FFFF}x";
+
+        for key in [tricky, "a/z", "A/upper"] {
+            repo.cas_put_object(
+                "b".into(),
+                key.into(),
+                write(&format!("etag-{key}")),
+                PutCondition::None,
+            )
+            .await
+            .expect("put");
+        }
+
+        let rows = repo
+            .list_objects("b", Some("a/".into()), None, None, 100)
+            .await
+            .expect("list prefix");
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a/z", tricky],
+            "{name}: prefix match is case-sensitive and has no upper bound"
+        );
+
+        let rows = repo
+            .list_objects("b", Some("a/".into()), None, Some("z".into()), 100)
+            .await
+            .expect("marker past prefix");
+        assert!(rows.is_empty(), "{name}");
+
+        let (versions, markers) = repo
+            .list_object_versions("b", Some("a/".into()), None, None, None, Some(100))
+            .await
+            .expect("versions");
+        assert!(markers.is_empty(), "{name}");
+        assert_eq!(
+            versions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a/z", tricky],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn versioning_and_delete_markers_match_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+
+        let first = repo
+            .cas_put_object("b".into(), "k".into(), write("e1"), PutCondition::None)
+            .await
+            .expect("put 1");
+        let second = repo
+            .cas_put_object("b".into(), "k".into(), write("e2"), PutCondition::None)
+            .await
+            .expect("put 2");
+        assert_ne!(first, second, "{name}");
+        assert_eq!(
+            repo.get_object("b", "k")
+                .await
+                .expect("get latest")
+                .version_id,
+            second,
+            "{name}"
+        );
+
+        let (deleted, is_marker) = repo
+            .delete_object_versioned("b", "k", None)
+            .await
+            .expect("delete without version");
+        let missing = deleted.expect("delete marker model");
+        assert!(is_marker, "{name}");
+        assert!(missing.is_delete_marker && missing.is_latest, "{name}");
+        assert_code(
+            repo.get_object("b", "k").await,
+            S3ErrorCode::NoSuchKey,
+            name,
+        );
+
+        let (versions, markers) = repo
+            .list_object_versions("b", None, None, None, None, Some(10))
+            .await
+            .expect("list versions");
+        assert_eq!(versions.len(), 2, "{name}");
+        assert_eq!(markers.len(), 1, "{name}");
+        assert_eq!(markers[0].version_id, missing.version_id, "{name}");
+
+        let (removed, created) = repo
+            .delete_object_versioned("b", "k", Some(&missing.version_id))
+            .await
+            .expect("delete marker");
+        assert_eq!(
+            removed.expect("removed marker").version_id,
+            missing.version_id,
+            "{name}"
+        );
+        assert!(!created, "{name}");
+
+        let restored = repo.get_object("b", "k").await.expect("promoted object");
+        assert_eq!(restored.version_id, second, "{name}");
+        let (versions, markers) = repo
+            .list_object_versions("b", None, None, None, None, Some(10))
+            .await
+            .expect("list after promotion");
+        assert_eq!(versions.len(), 2, "{name}");
+        assert!(markers.is_empty(), "{name}");
+        assert_eq!(versions.iter().filter(|r| r.is_latest).count(), 1, "{name}");
+
+        let latest = versions
+            .iter()
+            .find(|r| r.is_latest)
+            .expect("latest version");
+        let (removed, created) = repo
+            .delete_object_versioned("b", "k", Some(&latest.version_id))
+            .await
+            .expect("delete latest");
+        assert!(!created, "{name}");
+        assert!(removed.is_some(), "{name}");
+        let remaining = repo
+            .get_object("b", "k")
+            .await
+            .expect("older version is promoted");
+        assert_eq!(remaining.version_id, first, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn cas_conditions_match_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+
+        assert_code(
+            repo.cas_put_object(
+                "b".into(),
+                "k".into(),
+                write("e1"),
+                PutCondition::IfMatch("e1".into()),
+            )
+            .await,
+            S3ErrorCode::NoSuchKey,
+            name,
+        );
+
+        repo.cas_put_object(
+            "b".into(),
+            "k".into(),
+            write("e1"),
+            PutCondition::IfNoneMatchAny,
+        )
+        .await
+        .expect("create-only put");
+
+        assert_code(
+            repo.cas_put_object(
+                "b".into(),
+                "k".into(),
+                write("e2"),
+                PutCondition::IfNoneMatchAny,
+            )
+            .await,
+            S3ErrorCode::PreconditionFailed,
+            name,
+        );
+        assert_code(
+            repo.cas_put_object(
+                "b".into(),
+                "k".into(),
+                write("e2"),
+                PutCondition::IfMatch("wrong".into()),
+            )
+            .await,
+            S3ErrorCode::PreconditionFailed,
+            name,
+        );
+        assert_code(
+            repo.cas_put_object(
+                "b".into(),
+                "k".into(),
+                write("e2"),
+                PutCondition::IfNoneMatch("e1".into()),
+            )
+            .await,
+            S3ErrorCode::PreconditionFailed,
+            name,
+        );
+
+        repo.cas_put_object(
+            "b".into(),
+            "k".into(),
+            write("e2"),
+            PutCondition::IfMatch("e1".into()),
+        )
+        .await
+        .expect("matching If-Match");
+        repo.cas_put_object(
+            "b".into(),
+            "k".into(),
+            write("e3"),
+            PutCondition::IfNoneMatch("e1".into()),
+        )
+        .await
+        .expect("non-matching If-None-Match");
+
+        assert_code(
+            repo.cas_put_object(
+                "b".into(),
+                "missing".into(),
+                write("e1"),
+                PutCondition::IfMatchAny,
+            )
+            .await,
+            S3ErrorCode::NoSuchKey,
+            name,
+        );
+    }
+}
+
+#[tokio::test]
+async fn multipart_complete_and_abort_match_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+
+        let upload_content = serde_json::json!({
+            "1": {"hash": "d", "metadata_items": [{"id": "part-1", "offset": 0, "size": 1}]}
+        });
+
+        repo.register_new_blob("part-1".into(), 1)
+            .await
+            .expect("register part");
+        repo.upsert_multipart_upload_state(MultipartUploadStateUpdate {
+            bucket: "b".into(),
+            key: "k".into(),
+            upload_id: "u1".into(),
+            content_type: None,
+            user_metadata: serde_json::json!({}),
+            tags: serde_json::json!([]),
+            content: upload_content.clone(),
+        })
+        .await
+        .expect("create upload");
+
+        let (models, truncated) = repo
+            .list_multipart_uploads("b", None, None, None, Some(10))
+            .await
+            .expect("list uploads");
+        assert_eq!(models.len(), 1, "{name}");
+        assert!(!truncated, "{name}");
+        assert_eq!(models[0].upload_id, "u1", "{name}");
+        assert_eq!(repo.get_bucket_upload_count("b").await.expect("count"), 1);
+
+        let state = repo
+            .get_multipart_upload_state("b", "k", "u1")
+            .await
+            .expect("upload state");
+        assert_eq!(state.content, upload_content, "{name}");
+
+        let (version_id, released) = repo
+            .complete_multipart_upload(MultipartCompletion {
+                bucket: "b".into(),
+                key: "k".into(),
+                upload_id: "u1".into(),
+                expected_content: upload_content,
+                data: ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("e1".into()),
+                    content: content_for("part-1"),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                condition: PutCondition::None,
+                release_ids: Vec::new(),
+            })
+            .await
+            .expect("complete upload");
+        assert_eq!(version_id, "null", "{name}");
+        assert!(released.is_empty(), "{name}");
+        let object = repo.get_object("b", "k").await.expect("completed object");
+        assert_eq!(object.content, content_for("part-1"), "{name}");
+        assert_eq!(repo.blob_ref_count("part-1").await.expect("refs"), 1);
+        assert_code(
+            repo.get_multipart_upload_state("b", "k", "u1").await,
+            S3ErrorCode::NoSuchUpload,
+            name,
+        );
+
+        repo.register_new_blob("part-2".into(), 1)
+            .await
+            .expect("register abort blob");
+        repo.upsert_multipart_upload_state(MultipartUploadStateUpdate {
+            bucket: "b".into(),
+            key: "dropped".into(),
+            upload_id: "u2".into(),
+            content_type: None,
+            user_metadata: serde_json::json!({}),
+            tags: serde_json::json!([]),
+            content: content_for("part-2"),
+        })
+        .await
+        .expect("create aborted upload");
+
+        let released = repo
+            .delete_multipart_upload_state_releasing_blobs("b", "dropped", "u2", |content| {
+                let ids = content["item"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                    .collect();
+                Ok(ids)
+            })
+            .await
+            .expect("abort upload")
+            .expect("upload state");
+        assert_eq!(released, ["part-2"], "{name}");
+        assert_eq!(repo.blob_ref_count("part-2").await.expect("refs"), 0);
+        assert!(!repo.object_exists("b", "dropped").await.expect("no object"));
+    }
+}
+
+#[tokio::test]
+async fn blob_reference_counts_match_across_backends() {
+    for (name, repo) in backends().await {
+        repo.register_new_blob("b1".into(), 1)
+            .await
+            .expect("register blob");
+        assert_eq!(repo.blob_ref_count("b1").await.expect("refs"), 1);
+
+        repo.acquire_blob_refs(&[("b1".into(), 1)])
+            .await
+            .expect("acquire");
+        assert_eq!(repo.blob_ref_count("b1").await.expect("refs"), 2);
+
+        let released = repo
+            .release_blob_refs(&["b1".into()])
+            .await
+            .expect("first release");
+        assert!(released.is_empty(), "{name}");
+        let released = repo
+            .release_blob_refs(&["b1".into()])
+            .await
+            .expect("second release");
+        assert_eq!(released, ["b1"], "{name}");
+        assert_eq!(repo.blob_ref_count("b1").await.expect("refs"), 0);
+
+        let claimed = repo
+            .claim_released_blob_rows(&["b1".into()])
+            .await
+            .expect("claim");
+        assert_eq!(claimed, ["b1"], "{name}");
+        let again = repo
+            .claim_released_blob_rows(&["b1".into()])
+            .await
+            .expect("claim again");
+        assert!(again.is_empty(), "{name}");
+
+        let err = repo
+            .acquire_blob_refs(&[("b1".into(), 1)])
+            .await
+            .expect_err("a claimed blob cannot be acquired");
+        assert!(
+            format!("{err:?}").contains("claimed for deletion"),
+            "{name}: {err:?}"
+        );
+
+        repo.restore_released_blob_rows(&["b1".into()])
+            .await
+            .expect("restore");
+        assert_eq!(repo.blob_ref_count("b1").await.expect("refs"), 0);
+        repo.acquire_blob_refs(&[("b1".into(), 1)])
+            .await
+            .expect("acquire after restore");
+
+        let counts = repo
+            .blob_ref_counts(&["b1".into(), "absent".into()])
+            .await
+            .expect("ref counts");
+        assert_eq!(counts.get("b1"), Some(&1), "{name}");
+        assert_eq!(counts.get("absent"), Some(&0), "{name}");
+
+        repo.delete_released_blob_rows(&["b1".into()])
+            .await
+            .expect("live row stays");
+        assert_eq!(repo.blob_ref_count("b1").await.expect("refs"), 1);
+    }
+}
+
+#[tokio::test]
+async fn publish_intents_match_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.record_publish_intent("pid-1".into(), "b".into(), "k".into(), 1)
+            .await
+            .expect("record intent");
+
+        assert_code(
+            repo.record_publish_intent("pid-1".into(), "b".into(), "k".into(), 1)
+                .await,
+            S3ErrorCode::InternalError,
+            name,
+        );
+
+        let now = Utc::now();
+        let pending = repo
+            .pending_publish_intents(now + Duration::hours(1), 10)
+            .await
+            .expect("pending");
+        assert_eq!(pending.len(), 1, "{name}");
+        assert_eq!(pending[0].publish_id, "pid-1", "{name}");
+        assert!(pending[0].resolved_at.is_none(), "{name}");
+
+        let published = repo
+            .publish_object_with_new_blob(
+                "blob-1".into(),
+                Some("pid-1"),
+                "b".into(),
+                "k".into(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("e1".into()),
+                    content: content_for("blob-1"),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                PutCondition::None,
+            )
+            .await
+            .expect("publish");
+        assert_eq!(published, "null", "{name}");
+        assert_eq!(repo.blob_ref_count("blob-1").await.expect("refs"), 1);
+        assert!(
+            repo.pending_publish_intents(now + Duration::hours(1), 10)
+                .await
+                .expect("pending after publish")
+                .is_empty(),
+            "{name}: a resolved intent is not pending"
+        );
+
+        repo.record_publish_intent("pid-2".into(), "b".into(), "k2".into(), 1)
+            .await
+            .expect("record intent 2");
+        repo.clear_publish_intents(&["pid-1".into(), "pid-2".into()])
+            .await
+            .expect("clear intents");
+        assert!(
+            repo.pending_publish_intents(now + Duration::hours(1), 10)
+                .await
+                .expect("pending after clear")
+                .is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn orphan_blob_reconciliation_matches_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+
+        repo.register_new_blob("orphan".into(), 1)
+            .await
+            .expect("register orphan");
+        let removed = repo
+            .reconcile_orphan_blobs(Utc::now() + Duration::hours(1))
+            .await
+            .expect("reconcile");
+        assert_eq!(removed, 1, "{name}");
+        assert_eq!(repo.blob_ref_count("orphan").await.expect("refs"), 0);
+
+        let removed = repo
+            .reconcile_orphan_blobs(Utc::now() - Duration::hours(1))
+            .await
+            .expect("young rows are spared");
+        assert_eq!(removed, 0, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn sqlite_repository_persists_to_a_file() {
+    let path = std::env::temp_dir().join(format!("tele-s3-parity-{}.sqlite", uuid::Uuid::new_v4()));
+
+    {
+        let store = MetadataStore::open(crate::storage::DatabaseBackend::Sqlite, &path)
+            .await
+            .expect("open SQLite file");
+        let repo = Repository::init(store).await.expect("init repository");
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.cas_put_object("b".into(), "k".into(), write("e1"), PutCondition::None)
+            .await
+            .expect("put object");
+    }
+
+    {
+        let store = MetadataStore::open(crate::storage::DatabaseBackend::Sqlite, &path)
+            .await
+            .expect("reopen SQLite file");
+        let repo = Repository::init(store).await.expect("init repository");
+        let object = repo.get_object("b", "k").await.expect("persisted object");
+        assert_eq!(object.etag.as_deref(), Some("e1"));
+        assert!(repo.bucket_exists("b").await.expect("persisted bucket"));
+    }
+
+    let _ = std::fs::remove_file(path);
+}
