@@ -752,6 +752,25 @@ fn poisoned_flood_guard() -> BackendError {
     }
 }
 
+/// Clear a flood deadline after the wait for that deadline ends.
+///
+/// `until` is the deadline this task read before it slept. Another task may
+/// write a later deadline while this task sleeps. Clearing then would erase
+/// the later deadline. So this function clears the guard only while it still
+/// holds `until`.
+fn clear_flood_deadline(
+    guard: &Mutex<Option<Instant>>,
+    until: Instant,
+) -> Result<(), BackendError> {
+    let mut guard = guard.lock().map_err(|_| poisoned_flood_guard())?;
+
+    if *guard == Some(until) {
+        *guard = None;
+    }
+
+    Ok(())
+}
+
 /// Resolve a key to the message id to fetch.
 ///
 /// `Err` carries the [`ReadOutcome`] to report. A key this backend cannot
@@ -987,29 +1006,30 @@ impl Grammers {
     /// `operation` is the operation about to go out. It is the one that has to
     /// sit through whatever window another request opened.
     async fn check_flood_wait(&self, operation: &str) -> Result<(), BackendError> {
-        let wait_time = {
+        let wait = {
             let guard = self
                 .flood_guard
                 .lock()
                 .map_err(|_| poisoned_flood_guard())?;
 
-            if let Some(until) = *guard {
-                let now = Instant::now();
-                if until > now { Some(until - now) } else { None }
-            } else {
-                None
+            match *guard {
+                Some(until) => {
+                    let now = Instant::now();
+                    if until > now {
+                        Some((until, until - now))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
             }
         };
 
-        if let Some(duration) = wait_time {
+        if let Some((until, duration)) = wait {
             self.sleep_off_flood(operation, &self.peer_name(), duration)
                 .await;
 
-            let mut guard = self
-                .flood_guard
-                .lock()
-                .map_err(|_| poisoned_flood_guard())?;
-            *guard = None;
+            clear_flood_deadline(&self.flood_guard, until)?;
         }
 
         Ok(())
@@ -1788,6 +1808,49 @@ mod tests {
         assert_eq!(
             classify_rpc_error(420, "FLOOD_WAIT", Some(0)),
             RpcFailure::FloodWait(Duration::from_secs(1))
+        );
+    }
+
+    /// A wait must not erase a deadline a newer 420 response wrote.
+    ///
+    /// A real wait needs a live Telegram client. No client is available here.
+    /// So this test drives the guard directly. It writes a later deadline
+    /// after the first task reads `until`. Then it runs the post-wait clear.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_newer_flood_deadline_survives_a_stale_wait() {
+        let guard = Mutex::new(None);
+        let until = Instant::now() + Duration::from_secs(1);
+        let later = until + Duration::from_secs(5);
+
+        *guard.lock().expect("the guard starts unlocked") = Some(until);
+        // The first task holds `until` and sleeps. The lock is released.
+        *guard.lock().expect("the second task takes the guard") = Some(later);
+
+        clear_flood_deadline(&guard, until).expect("the guard is not poisoned");
+
+        assert_eq!(
+            *guard.lock().expect("the guard is not poisoned"),
+            Some(later),
+            "a stale task must not erase a newer deadline"
+        );
+    }
+
+    /// The deadline a task slept through must be cleared.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn an_unreplaced_flood_deadline_is_cleared_after_the_wait() {
+        let guard = Mutex::new(None);
+        let until = Instant::now() + Duration::from_secs(1);
+
+        *guard.lock().expect("the guard starts unlocked") = Some(until);
+
+        clear_flood_deadline(&guard, until).expect("the guard is not poisoned");
+
+        assert_eq!(
+            *guard.lock().expect("the guard is not poisoned"),
+            None,
+            "the deadline this task slept through must be cleared"
         );
     }
 
