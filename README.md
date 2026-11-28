@@ -309,7 +309,7 @@ Blob ref-counting keeps shared slices (e.g. `UploadPartCopy` ranges, `CopyObject
 ## Development
 
 ```bash
-cargo test --all-targets --all-features --locked # 199 lib + 14 main + 36 aws + 2 conditional + 3 presigned (per CI in `.github/workflows/ci.yml`)
+cargo test --all-targets --all-features --locked # 224 lib + 44 main + 37 aws + 2 conditional + 3 presigned (per CI in `.github/workflows/ci.yml`)
 cargo test --test presigned -- --nocapture # presigned generation only (no endpoint)
 ```
 
