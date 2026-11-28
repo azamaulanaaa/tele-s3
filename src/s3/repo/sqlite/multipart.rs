@@ -5,7 +5,7 @@ use sea_orm::prelude::Expr;
 use sea_orm::sea_query::{IntoCondition, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, QueryTrait, Set, TransactionTrait,
+    QuerySelect, QueryTrait, Set,
 };
 use tracing::instrument;
 
@@ -231,7 +231,9 @@ impl Repository {
     where
         F: FnOnce(&serde_json::Value) -> S3Result<Vec<String>> + Send + 'static,
     {
-        let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_immediate(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
 
         let result: S3Result<Option<Vec<String>>> = async {
             let model = entity::multipart_upload_state::Entity::find_by_id((
@@ -296,7 +298,9 @@ impl Repository {
             release_ids,
         } = completion;
 
-        let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_immediate(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
 
         let result: S3Result<(String, Vec<String>)> = async {
             let model = entity::multipart_upload_state::Entity::find_by_id((
@@ -364,7 +368,9 @@ impl Repository {
         const MAX_ATTEMPTS: usize = 8;
 
         for _ in 0..MAX_ATTEMPTS {
-            let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+            let txn = crate::storage::begin_immediate(&self.db)
+                .await
+                .map_err(S3Error::internal_error)?;
 
             let result: S3Result<Option<Vec<String>>> = async {
                 let model = entity::multipart_upload_state::Entity::find_by_id((
@@ -506,7 +512,9 @@ impl Repository {
         const MAX_ATTEMPTS: usize = 8;
 
         for _ in 0..MAX_ATTEMPTS {
-            let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+            let txn = crate::storage::begin_immediate(&self.db)
+                .await
+                .map_err(S3Error::internal_error)?;
 
             let result: S3Result<bool> = async {
                 let model = Self::find_multipart_upload_state(&txn, bucket, key, upload_id).await?;

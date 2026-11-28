@@ -3,6 +3,22 @@
 //! The schema comes from the SeaORM entities in [`entity`]. The code syncs it
 //! at start-up. The repository uses the same row types as the redb backend, so
 //! callers do not see which backend is active.
+//!
+//! # Connection settings
+//!
+//! The store opens `database_path` as one SQLite file. It sets these options:
+//!
+//! - Journal mode: WAL. Readers do not block the writer.
+//! - Synchronous mode: NORMAL. This is the usual setting for WAL.
+//! - Busy timeout: 10 seconds. A writer waits this long for the write lock.
+//! - Pool size: 16 connections. Reads can use every connection.
+//!
+//! Every write starts with `BEGIN IMMEDIATE`. SQLite lets one write
+//! transaction change the file at a time. A deferred transaction would read
+//! before it writes. Two writers could then both read, and one would fail when
+//! it upgrades its lock. `BEGIN IMMEDIATE` takes the write lock before the
+//! condition check. Other writers wait in the busy timeout. This serializes
+//! writers in the same way as the redb backend.
 
 use s3s::S3Result;
 use sea_orm::{DatabaseConnection, DbErr};

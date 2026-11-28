@@ -102,7 +102,7 @@ impl Session for SqliteSession {
     #[instrument(skip(self), level = "debug")]
     fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let txn = self.begin().await?;
+            let txn = crate::storage::begin_immediate(&self.inner).await?;
 
             let _ = entity::dc_home::Entity::delete_many().exec(&txn).await?;
             let _ = entity::dc_home::ActiveModel { dc_id: Set(dc_id) }
@@ -182,7 +182,7 @@ impl Session for SqliteSession {
     fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
         let dc_option = dc_option.clone();
         Box::pin(async move {
-            let txn = self.begin().await?;
+            let txn = crate::storage::begin_immediate(&self.inner).await?;
 
             entity::dc_option::Entity::delete_many()
                 .filter(entity::dc_option::Column::DcId.eq(dc_option.id))
@@ -290,7 +290,7 @@ impl Session for SqliteSession {
 
             let hash = peer.auth().map(grammers_session::types::PeerAuth::hash);
 
-            let txn = self.begin().await?;
+            let txn = crate::storage::begin_immediate(&self.inner).await?;
 
             entity::peer_info::Entity::delete_many()
                 .filter(
@@ -349,7 +349,7 @@ impl Session for SqliteSession {
         update_state: UpdateState,
     ) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let txn = self.begin().await?;
+            let txn = crate::storage::begin_immediate(&self.inner).await?;
 
             match update_state {
                 UpdateState::All(updates_state) => {

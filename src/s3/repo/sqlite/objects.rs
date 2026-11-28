@@ -1,7 +1,7 @@
 use s3s::{S3Error, S3ErrorCode, S3Result};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseTransaction, EntityTrait, ExprTrait, QueryFilter, QueryOrder,
-    QuerySelect, QueryTrait, Set, TransactionTrait,
+    QuerySelect, QueryTrait, Set,
     prelude::Expr,
     sea_query::{IntoCondition, OnConflict, Query},
 };
@@ -92,7 +92,9 @@ impl Repository {
         data: ObjectWrite,
         condition: PutCondition,
     ) -> S3Result<String> {
-        let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_immediate(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
 
         let result = self
             .cas_put_object_txn(&txn, bucket, key, data, condition)
@@ -123,7 +125,9 @@ impl Repository {
         data: ObjectWrite,
         condition: PutCondition,
     ) -> S3Result<String> {
-        let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_immediate(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
         let blob_size = data.size;
 
         let result = async {
@@ -431,7 +435,9 @@ impl Repository {
         key: String,
         data: ObjectWrite,
     ) -> S3Result<String> {
-        let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_immediate(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
 
         let bucket_model = Self::get_bucket_txn(&txn, &bucket).await?;
         let versioning = bucket_model.versioning_status;
@@ -485,7 +491,9 @@ impl Repository {
         key: &str,
         version_id: Option<&str>,
     ) -> S3Result<(Option<ObjectRow>, bool)> {
-        let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_immediate(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
 
         let result = self
             .delete_object_versioned_txn(&txn, bucket, key, version_id)

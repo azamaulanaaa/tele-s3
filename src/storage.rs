@@ -15,7 +15,13 @@
 use std::{path::Path, sync::Arc};
 
 #[cfg(feature = "sqlite")]
-use sea_orm::{Database as SeaOrmDatabase, DatabaseConnection};
+use std::time::Duration;
+
+#[cfg(feature = "sqlite")]
+use sea_orm::{
+    ConnectOptions, Database as SeaOrmDatabase, DatabaseConnection, DatabaseTransaction, DbErr,
+    SqliteTransactionMode, TransactionOptions, TransactionTrait,
+};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -292,6 +298,44 @@ impl DatabaseBackend {
     }
 }
 
+/// How long a SQLite writer waits for the write lock.
+#[cfg(feature = "sqlite")]
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The connection pool size for SQLite. Readers can use every connection.
+#[cfg(feature = "sqlite")]
+const SQLITE_MAX_CONNECTIONS: u32 = 16;
+
+/// Build SQLite connection options for `url`.
+#[cfg(feature = "sqlite")]
+fn sqlite_connect_options(url: String) -> ConnectOptions {
+    let mut options = ConnectOptions::new(url);
+    options
+        .max_connections(SQLITE_MAX_CONNECTIONS)
+        .min_connections(1)
+        .map_sqlx_sqlite_opts(|opts| {
+            opts.journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Wal)
+                .busy_timeout(SQLITE_BUSY_TIMEOUT)
+                .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Normal)
+        });
+
+    options
+}
+
+/// Start a write transaction that takes the SQLite write lock at once.
+///
+/// A deferred transaction reads before it writes. Two writers can then both
+/// read, and one fails when it upgrades its lock. `BEGIN IMMEDIATE` takes the
+/// lock before the first statement, so writers wait in the busy timeout instead.
+#[cfg(feature = "sqlite")]
+pub(crate) async fn begin_immediate(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
+    db.begin_with_options(TransactionOptions {
+        sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+        ..TransactionOptions::default()
+    })
+    .await
+}
+
 /// The process-level metadata store handle.
 ///
 /// The S3 repository and the Telegram session store share one handle. A redb
@@ -327,7 +371,7 @@ impl MetadataStore {
     pub(crate) async fn in_memory_sqlite() -> anyhow::Result<Self> {
         let name = uuid::Uuid::new_v4();
         let url = format!("sqlite:file:memdb-{name}?mode=memory&cache=shared");
-        let db = SeaOrmDatabase::connect(&url).await?;
+        let db = SeaOrmDatabase::connect(sqlite_connect_options(url)).await?;
 
         Ok(Self::Sqlite(Arc::new(db)))
     }
@@ -336,7 +380,7 @@ impl MetadataStore {
     async fn open_sqlite(path: &Path) -> anyhow::Result<Self> {
         let path_text = path.to_string_lossy();
         let url = format!("sqlite://{path_text}?mode=rwc");
-        let db = SeaOrmDatabase::connect(&url)
+        let db = SeaOrmDatabase::connect(sqlite_connect_options(url))
             .await
             .map_err(|err| anyhow::anyhow!("open SQLite database {path_text:?}: {err}"))?;
 

@@ -4,7 +4,7 @@ use s3s::{S3Error, S3Result};
 use sea_orm::prelude::Expr;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, ExprTrait, QueryFilter, QueryOrder,
-    QuerySelect, QueryTrait, Set, TransactionTrait,
+    QuerySelect, QueryTrait, Set,
 };
 use tracing::instrument;
 
@@ -206,7 +206,9 @@ impl Repository {
         }
 
         let backend = self.db.get_database_backend();
-        let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_immediate(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
 
         let result: S3Result<()> = async {
             for (id, size) in items {
@@ -268,7 +270,9 @@ impl Repository {
             return Ok(Vec::new());
         }
 
-        let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_immediate(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
         let result = Self::release_blob_refs_on(&txn, ids).await;
 
         match result {
@@ -359,7 +363,9 @@ impl Repository {
             return Ok(Vec::new());
         }
 
-        let txn = self.db.begin().await.map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_immediate(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
 
         let result: S3Result<Vec<String>> = async {
             let mut distinct: Vec<&str> = ids.iter().map(String::as_str).collect();
