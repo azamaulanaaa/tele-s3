@@ -90,12 +90,13 @@ static USERNAME: SettingSpec = SettingSpec {
     required: true,
     secret: false,
 };
-static DATABASE_PATH: SettingSpec = SettingSpec {
-    name: "database_path",
-    cli_flag: "database-path",
-    env_var: "TELE_S3_DATABASE_PATH",
+static DATABASE_URL: SettingSpec = SettingSpec {
+    name: "database_url",
+    cli_flag: "database-url",
+    env_var: "TELE_S3_DATABASE_URL",
     required: true,
-    secret: false,
+    // A PostgreSQL URL can hold a password.
+    secret: true,
 };
 static DATABASE_BACKEND: SettingSpec = SettingSpec {
     name: "database_backend",
@@ -189,7 +190,7 @@ static SETTINGS: &[&SettingSpec] = &[
     &API_HASH,
     &BOT_TOKEN,
     &USERNAME,
-    &DATABASE_PATH,
+    &DATABASE_URL,
     &DATABASE_BACKEND,
     &LISTEN_PORT,
     &AUTH_ACCESS_KEY,
@@ -228,14 +229,15 @@ pub(crate) struct Args {
     #[arg(long)]
     pub username: Option<String>,
 
-    /// Path to the metadata store file.
+    /// Location of the metadata store.
     ///
     /// The redb backend uses it as a redb file. The SQLite backend uses it as
-    /// a SQLite database file.
+    /// a SQLite database file. The PostgreSQL backend uses it as a connection
+    /// URL that starts with `postgres://` or `postgresql://`.
     #[arg(long)]
-    pub database_path: Option<String>,
+    pub database_url: Option<String>,
 
-    /// Metadata database backend. Accepts `redb` or `sqlite`.
+    /// Metadata database backend. Accepts `redb`, `sqlite`, or `postgres`.
     #[arg(long)]
     pub database_backend: Option<String>,
 
@@ -295,7 +297,7 @@ pub(crate) struct FileConfig {
     pub api_hash: Option<String>,
     pub bot_token: Option<String>,
     pub username: Option<String>,
-    pub database_path: Option<String>,
+    pub database_url: Option<String>,
     pub database_backend: Option<String>,
     pub listen_port: Option<u16>,
     pub auth_access_key: Option<String>,
@@ -357,8 +359,12 @@ pub(crate) struct Config {
     pub bot_token: String,
     pub username: String,
 
-    /// Path to the metadata store file, for example `"storage.redb"`.
-    pub database_path: String,
+    /// Location of the metadata store.
+    ///
+    /// redb and SQLite use a filesystem path, for example `"storage.redb"`.
+    /// PostgreSQL uses a URL that starts with `postgres://` or
+    /// `postgresql://`.
+    pub database_url: String,
 
     /// Metadata database backend. redb is the default.
     pub database_backend: DatabaseBackend,
@@ -462,9 +468,9 @@ impl Config {
             parse_text,
             &mut warnings,
         )?;
-        let database_path = resolve_field(
-            &DATABASE_PATH,
-            FieldLayers::new(args.database_path, file.database_path, None),
+        let database_url = resolve_field(
+            &DATABASE_URL,
+            FieldLayers::new(args.database_url, file.database_url, None),
             env,
             parse_text,
             &mut warnings,
@@ -474,6 +480,7 @@ impl Config {
             env,
             file.database_backend.as_deref(),
         )?;
+        validate_database_url(database_backend, &database_url)?;
         let listen_port = resolve_field(
             &LISTEN_PORT,
             FieldLayers::new(args.listen_port, file.listen_port, None),
@@ -615,7 +622,7 @@ impl Config {
                 api_hash,
                 bot_token,
                 username,
-                database_path,
+                database_url,
                 database_backend,
                 listen_port,
                 auth_access_key,
@@ -759,8 +766,43 @@ fn invalid_backend(origin: &'static str, raw: &str) -> ConfigError {
     ConfigError::invalid(
         &DATABASE_BACKEND,
         origin,
-        format!("unknown database backend {raw:?}. Use \"redb\" or \"sqlite\"."),
+        format!("unknown database backend {raw:?}. Use \"redb\", \"sqlite\", or \"postgres\"."),
     )
+}
+
+/// Check that `url` has the shape the selected backend needs.
+///
+/// A redb or SQLite value is a filesystem path. A PostgreSQL value is a
+/// connection URL. The check runs after every source is resolved, so it names
+/// the backend that rejected the value.
+fn validate_database_url(backend: DatabaseBackend, url: &str) -> Result<(), ConfigError> {
+    let value = url.trim();
+
+    match backend {
+        DatabaseBackend::Redb | DatabaseBackend::Sqlite => {
+            if value.contains("://") {
+                return Err(ConfigError::invalid(
+                    &DATABASE_URL,
+                    "the resolved configuration",
+                    format!(
+                        "the {} backend needs a filesystem path, but the value contains \"://\"",
+                        backend.as_str()
+                    ),
+                ));
+            }
+        }
+        DatabaseBackend::Postgres => {
+            if !(value.starts_with("postgres://") || value.starts_with("postgresql://")) {
+                return Err(ConfigError::invalid(
+                    &DATABASE_URL,
+                    "the resolved configuration",
+                    "the postgres backend needs a URL that starts with \"postgres://\" or \"postgresql://\"",
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Parse a number from an environment value.
@@ -954,7 +996,7 @@ mod tests {
             api_hash: Some("api-hash".to_string()),
             bot_token: Some("12345:bot-token".to_string()),
             username: Some("storage-channel".to_string()),
-            database_path: Some("storage.redb".to_string()),
+            database_url: Some("storage.redb".to_string()),
             listen_port: Some(8000),
             auth_access_key: Some("access-key".to_string()),
             auth_secret_key: Some("secret-key".to_string()),
@@ -983,7 +1025,7 @@ mod tests {
             "api_hash" => "\"api-hash\"",
             "bot_token" => "\"12345:bot-token\"",
             "username" => "\"storage-channel\"",
-            "database_path" => "\"storage.redb\"",
+            "database_url" => "\"storage.redb\"",
             "database_backend" => "\"redb\"",
             "listen_port" => "8000",
             "auth_access_key" => "\"access-key\"",
@@ -1013,7 +1055,7 @@ mod tests {
             "api_hash" => file.api_hash = None,
             "bot_token" => file.bot_token = None,
             "username" => file.username = None,
-            "database_path" => file.database_path = None,
+            "database_url" => file.database_url = None,
             "listen_port" => file.listen_port = None,
             "auth_access_key" => file.auth_access_key = None,
             "auth_secret_key" => file.auth_secret_key = None,
@@ -1342,9 +1384,107 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_database_backend_from_the_cli_is_an_error() {
+    fn the_postgres_backend_resolves_from_toml() {
+        let file = FileConfig {
+            database_backend: Some("postgres".to_string()),
+            database_url: Some("postgres://db.internal/tele_s3".to_string()),
+            ..required_file()
+        };
+
+        let resolved =
+            resolve_with(empty_args(), &HashMap::new(), file).expect("the config resolves");
+        assert_eq!(resolved.config.database_backend, DatabaseBackend::Postgres);
+    }
+
+    #[test]
+    fn the_postgres_backend_resolves_from_the_cli() {
         let mut args = empty_args();
         args.database_backend = Some("postgres".to_string());
+        args.database_url = Some("postgres://db.internal/tele_s3".to_string());
+
+        let resolved =
+            resolve_with(args, &HashMap::new(), required_file()).expect("the config resolves");
+        assert_eq!(resolved.config.database_backend, DatabaseBackend::Postgres);
+    }
+
+    #[test]
+    fn the_postgres_backend_resolves_from_the_environment() {
+        let env = env_map(&[
+            ("TELE_S3_DATABASE_BACKEND", "postgres"),
+            ("TELE_S3_DATABASE_URL", "postgres://db.internal/tele_s3"),
+        ]);
+
+        let resolved =
+            resolve_with(empty_args(), &env, required_file()).expect("the config resolves");
+        assert_eq!(resolved.config.database_backend, DatabaseBackend::Postgres);
+        assert_eq!(
+            resolved.config.database_url,
+            "postgres://db.internal/tele_s3"
+        );
+    }
+
+    #[test]
+    fn the_postgresql_alias_selects_postgres() {
+        let file = FileConfig {
+            database_backend: Some(" PostgreSQL ".to_string()),
+            database_url: Some("postgresql://db.internal/tele_s3".to_string()),
+            ..required_file()
+        };
+
+        let resolved =
+            resolve_with(empty_args(), &HashMap::new(), file).expect("the config resolves");
+        assert_eq!(resolved.config.database_backend, DatabaseBackend::Postgres);
+    }
+
+    #[test]
+    fn a_postgres_backend_rejects_a_bare_path() {
+        let file = FileConfig {
+            database_backend: Some("postgres".to_string()),
+            database_url: Some("storage.db".to_string()),
+            ..required_file()
+        };
+
+        let error = resolve_with(empty_args(), &HashMap::new(), file)
+            .expect_err("a bare path is not a PostgreSQL URL");
+        let message = error.to_string();
+        assert!(message.contains("postgres"), "{message}");
+        assert!(message.contains("postgres://"), "{message}");
+    }
+
+    #[test]
+    fn a_redb_backend_rejects_a_url() {
+        let file = FileConfig {
+            database_backend: Some("redb".to_string()),
+            database_url: Some("postgres://db.internal/tele_s3".to_string()),
+            ..required_file()
+        };
+
+        let error = resolve_with(empty_args(), &HashMap::new(), file)
+            .expect_err("a URL is not a redb path");
+        let message = error.to_string();
+        assert!(message.contains("redb"), "{message}");
+        assert!(message.contains("filesystem path"), "{message}");
+    }
+
+    #[test]
+    fn a_sqlite_backend_rejects_a_url() {
+        let file = FileConfig {
+            database_backend: Some("sqlite".to_string()),
+            database_url: Some("postgres://db.internal/tele_s3".to_string()),
+            ..required_file()
+        };
+
+        let error = resolve_with(empty_args(), &HashMap::new(), file)
+            .expect_err("a URL is not a SQLite path");
+        let message = error.to_string();
+        assert!(message.contains("sqlite"), "{message}");
+        assert!(message.contains("filesystem path"), "{message}");
+    }
+
+    #[test]
+    fn an_unknown_database_backend_from_the_cli_is_an_error() {
+        let mut args = empty_args();
+        args.database_backend = Some("mongo".to_string());
 
         let error = resolve_with(args, &HashMap::new(), required_file())
             .expect_err("an unknown backend must fail");
@@ -1354,7 +1494,7 @@ mod tests {
     #[test]
     fn an_unknown_database_backend_from_toml_is_an_error() {
         let file = FileConfig {
-            database_backend: Some("postgres".to_string()),
+            database_backend: Some("mongo".to_string()),
             ..required_file()
         };
 
@@ -1365,7 +1505,7 @@ mod tests {
 
     #[test]
     fn an_unknown_database_backend_from_the_environment_is_an_error() {
-        let env = env_map(&[("TELE_S3_DATABASE_BACKEND", "postgres")]);
+        let env = env_map(&[("TELE_S3_DATABASE_BACKEND", "mongo")]);
 
         let error = resolve_with(empty_args(), &env, required_file())
             .expect_err("an unknown backend must fail");

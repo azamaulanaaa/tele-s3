@@ -782,9 +782,10 @@ async fn orphan_blob_reconciliation_matches_across_backends() {
 #[tokio::test]
 async fn sqlite_repository_persists_to_a_file() {
     let path = std::env::temp_dir().join(format!("tele-s3-parity-{}.sqlite", uuid::Uuid::new_v4()));
+    let path_text = path.to_str().expect("the temporary path is UTF-8");
 
     {
-        let store = MetadataStore::open(crate::storage::DatabaseBackend::Sqlite, &path)
+        let store = MetadataStore::open(crate::storage::DatabaseBackend::Sqlite, path_text)
             .await
             .expect("open SQLite file");
         let repo = Repository::init(store).await.expect("init repository");
@@ -797,7 +798,7 @@ async fn sqlite_repository_persists_to_a_file() {
     }
 
     {
-        let store = MetadataStore::open(crate::storage::DatabaseBackend::Sqlite, &path)
+        let store = MetadataStore::open(crate::storage::DatabaseBackend::Sqlite, path_text)
             .await
             .expect("reopen SQLite file");
         let repo = Repository::init(store).await.expect("init repository");

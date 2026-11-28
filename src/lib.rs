@@ -6,5 +6,5 @@ pub mod admin;
 pub mod backend;
 /// S3 API implementation.
 pub mod s3;
-/// Shared metadata store with redb and SQLite backends.
+/// Shared metadata store with redb, SQLite, and PostgreSQL backends.
 pub mod storage;

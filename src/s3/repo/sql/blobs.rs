@@ -39,7 +39,7 @@ impl Repository {
 
         let active_model = entity::blob::ActiveModel {
             id: Set(id),
-            size: Set(Self::checked_size(size)?),
+            size: Set(i64::from(Self::checked_size(size)?)),
             refs: Set(1),
             created_at: Set(chrono::Local::now().to_utc()),
         };
@@ -90,7 +90,7 @@ impl Repository {
             publish_id: Set(publish_id),
             bucket_id: Set(bucket_id),
             object_id: Set(object_id),
-            size: Set(Self::checked_size(size)?),
+            size: Set(i64::from(Self::checked_size(size)?)),
             blob_id: Set(None),
             created_at: Set(chrono::Local::now().to_utc()),
             resolved_at: Set(None),
@@ -170,7 +170,7 @@ impl Repository {
             .await
             .map_err(S3Error::internal_error)?;
 
-        Ok(models.into_iter().map(Into::into).collect())
+        models.into_iter().map(TryInto::try_into).collect()
     }
 
     /// Drop the recorded intents whose publishes are settled.
@@ -206,17 +206,17 @@ impl Repository {
         }
 
         let backend = self.db.get_database_backend();
-        let txn = crate::storage::begin_immediate(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
 
         let result: S3Result<()> = async {
             for (id, size) in items {
-                let size32 = Self::checked_size(*size)?;
+                let stored = i64::from(Self::checked_size(*size)?);
                 let now = chrono::Local::now().to_utc();
                 let values = [
                     sea_orm::Value::from(id.clone()),
-                    sea_orm::Value::from(size32),
+                    sea_orm::Value::from(stored),
                     sea_orm::Value::from(now),
                 ];
                 let sql = match backend {
@@ -270,7 +270,7 @@ impl Repository {
             return Ok(Vec::new());
         }
 
-        let txn = crate::storage::begin_immediate(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
         let result = Self::release_blob_refs_on(&txn, ids).await;
@@ -363,7 +363,7 @@ impl Repository {
             return Ok(Vec::new());
         }
 
-        let txn = crate::storage::begin_immediate(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
 

@@ -3,10 +3,11 @@ api_hash = "your_api_hash_here"
 bot_token = "1234567890:AAHfiqksKZ8WmR2zSjiQ7_v4TMAKdiHm9T0"
 username = "your_username"
 
-# Metadata store path. redb is the default backend and is on by default.
-# SQLite is optional: set `database_backend = "sqlite"` and use a SQLite file.
-# The two backends do not share data.
-database_path = "storage.redb"
+# Metadata store location. redb is the default backend.
+# - redb and sqlite: a filesystem path.
+# - postgres: a URL that starts with `postgres://` or `postgresql://`.
+# The backends do not share data.
+database_url = "storage.redb"
 database_backend = "redb"
 
 listen_port = 8000

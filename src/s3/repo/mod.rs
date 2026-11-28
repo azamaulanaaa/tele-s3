@@ -5,10 +5,10 @@ use s3s::{S3Error, S3ErrorCode, S3Result};
 use tracing::instrument;
 
 mod redb;
-#[cfg(feature = "sqlite")]
-mod sqlite;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod sql;
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
 mod parity;
 
 /// Precondition for a compare-and-swap object write.
@@ -77,7 +77,10 @@ pub(crate) struct MultipartCompletion {
 
 /// One row of a `ListObjects` or `ListObjectsV2` page.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "sqlite", derive(sea_orm::FromQueryResult))]
+#[cfg_attr(
+    any(feature = "sqlite", feature = "postgres"),
+    derive(sea_orm::FromQueryResult)
+)]
 pub(crate) struct ObjectListRow {
     /// The key. It is also the `next_marker` cursor. It is also the input to
     /// the handler's `CommonPrefix` rollup.
@@ -88,7 +91,10 @@ pub(crate) struct ObjectListRow {
 
 /// One row of a `ListObjectVersions` page.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "sqlite", derive(sea_orm::FromQueryResult))]
+#[cfg_attr(
+    any(feature = "sqlite", feature = "postgres"),
+    derive(sea_orm::FromQueryResult)
+)]
 pub(crate) struct ObjectVersionRow {
     /// The key. It is also the `next_key_marker` cursor. It is also the
     /// `CommonPrefix` input.
@@ -107,8 +113,8 @@ pub(crate) struct ObjectVersionRow {
 /// An S3 metadata repository over one metadata store.
 pub(crate) enum Repository {
     Redb(redb::Repository),
-    #[cfg(feature = "sqlite")]
-    Sqlite(sqlite::Repository),
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    Sql(sql::Repository),
 }
 
 impl Repository {
@@ -119,9 +125,9 @@ impl Repository {
             crate::storage::MetadataStore::Redb(store) => {
                 Ok(Self::Redb(redb::Repository::init(store).await?))
             }
-            #[cfg(feature = "sqlite")]
-            crate::storage::MetadataStore::Sqlite(db) => {
-                Ok(Self::Sqlite(sqlite::Repository::init((*db).clone()).await?))
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            crate::storage::MetadataStore::Sql(db) => {
+                Ok(Self::Sql(sql::Repository::init((*db).clone()).await?))
             }
         }
     }
@@ -130,13 +136,13 @@ impl Repository {
     ///
     /// # Panics
     ///
-    /// Panics when the repository uses the SQLite backend.
+    /// Panics when the repository uses the SQL backend.
     #[cfg(test)]
     pub(crate) fn redb_store(&self) -> &crate::storage::Store {
         match self {
             Self::Redb(repo) => &repo.store,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(_) => panic!("the test requested the redb store from a SQLite repository"),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(_) => panic!("the test requested the redb store from a SQL repository"),
         }
     }
 
@@ -149,8 +155,8 @@ impl Repository {
     pub(crate) async fn get_bucket_versioning(&self, bucket: &str) -> S3Result<Option<String>> {
         match self {
             Self::Redb(repo) => repo.get_bucket_versioning(bucket).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.get_bucket_versioning(bucket).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.get_bucket_versioning(bucket).await,
         }
     }
 
@@ -161,56 +167,56 @@ impl Repository {
     ) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.put_bucket_versioning(bucket, status).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.put_bucket_versioning(bucket, status).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.put_bucket_versioning(bucket, status).await,
         }
     }
 
     pub(crate) async fn create_bucket(&self, name: String, region: Option<String>) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.create_bucket(name, region).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.create_bucket(name, region).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.create_bucket(name, region).await,
         }
     }
 
     pub(crate) async fn list_buckets(&self) -> S3Result<Vec<crate::storage::BucketRow>> {
         match self {
             Self::Redb(repo) => repo.list_buckets().await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.list_buckets().await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.list_buckets().await,
         }
     }
 
     pub(crate) async fn delete_bucket(&self, name: &str) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.delete_bucket(name).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.delete_bucket(name).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.delete_bucket(name).await,
         }
     }
 
     pub(crate) async fn get_bucket_object_count(&self, name: &str) -> S3Result<u64> {
         match self {
             Self::Redb(repo) => repo.get_bucket_object_count(name).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.get_bucket_object_count(name).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.get_bucket_object_count(name).await,
         }
     }
 
     pub(crate) async fn bucket_exists(&self, name: &str) -> S3Result<bool> {
         match self {
             Self::Redb(repo) => repo.bucket_exists(name).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.bucket_exists(name).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.bucket_exists(name).await,
         }
     }
 
     pub(crate) async fn get_bucket(&self, name: &str) -> S3Result<crate::storage::BucketRow> {
         match self {
             Self::Redb(repo) => repo.get_bucket(name).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.get_bucket(name).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.get_bucket(name).await,
         }
     }
 
@@ -222,8 +228,8 @@ impl Repository {
     ) -> S3Result<crate::storage::ObjectRow> {
         match self {
             Self::Redb(repo) => repo.get_object_version(bucket, key, version_id).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.get_object_version(bucket, key, version_id).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.get_object_version(bucket, key, version_id).await,
         }
     }
 
@@ -236,8 +242,8 @@ impl Repository {
     ) -> S3Result<String> {
         match self {
             Self::Redb(repo) => repo.cas_put_object(bucket, key, data, condition).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.cas_put_object(bucket, key, data, condition).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.cas_put_object(bucket, key, data, condition).await,
         }
     }
 
@@ -256,8 +262,8 @@ impl Repository {
                 repo.publish_object_with_new_blob(blob_id, publish_id, bucket, key, data, condition)
                     .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.publish_object_with_new_blob(blob_id, publish_id, bucket, key, data, condition)
                     .await
             }
@@ -276,8 +282,8 @@ impl Repository {
                 repo.set_object_tags_versioned(bucket, key, version_id, tags)
                     .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.set_object_tags_versioned(bucket, key, version_id, tags)
                     .await
             }
@@ -291,8 +297,8 @@ impl Repository {
     ) -> S3Result<Option<String>> {
         match self {
             Self::Redb(repo) => repo.latest_version_id(bucket, key).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.latest_version_id(bucket, key).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.latest_version_id(bucket, key).await,
         }
     }
 
@@ -303,8 +309,8 @@ impl Repository {
     ) -> S3Result<Option<crate::storage::ObjectRow>> {
         match self {
             Self::Redb(repo) => repo.get_latest_raw(bucket, key).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.get_latest_raw(bucket, key).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.get_latest_raw(bucket, key).await,
         }
     }
 
@@ -316,8 +322,8 @@ impl Repository {
     ) -> S3Result<String> {
         match self {
             Self::Redb(repo) => repo.upsert_object(bucket, key, data).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.upsert_object(bucket, key, data).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.upsert_object(bucket, key, data).await,
         }
     }
 
@@ -325,8 +331,8 @@ impl Repository {
     pub(crate) async fn object_exists(&self, bucket: &str, key: &str) -> S3Result<bool> {
         match self {
             Self::Redb(repo) => repo.object_exists(bucket, key).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.object_exists(bucket, key).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.object_exists(bucket, key).await,
         }
     }
 
@@ -337,8 +343,8 @@ impl Repository {
     ) -> S3Result<crate::storage::ObjectRow> {
         match self {
             Self::Redb(repo) => repo.get_object(bucket, key).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.get_object(bucket, key).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.get_object(bucket, key).await,
         }
     }
 
@@ -350,8 +356,8 @@ impl Repository {
     ) -> S3Result<(Option<crate::storage::ObjectRow>, bool)> {
         match self {
             Self::Redb(repo) => repo.delete_object_versioned(bucket, key, version_id).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.delete_object_versioned(bucket, key, version_id).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.delete_object_versioned(bucket, key, version_id).await,
         }
     }
 
@@ -368,8 +374,8 @@ impl Repository {
                 repo.list_objects(bucket, prefix, delimiter, marker, limit)
                     .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.list_objects(bucket, prefix, delimiter, marker, limit)
                     .await
             }
@@ -398,8 +404,8 @@ impl Repository {
                 )
                 .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.list_object_versions(
                     bucket,
                     prefix,
@@ -416,8 +422,8 @@ impl Repository {
     pub(crate) async fn register_new_blob(&self, id: String, size: u64) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.register_new_blob(id, size).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.register_new_blob(id, size).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.register_new_blob(id, size).await,
         }
     }
 
@@ -433,8 +439,8 @@ impl Repository {
                 repo.record_publish_intent(publish_id, bucket_id, object_id, size)
                     .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.record_publish_intent(publish_id, bucket_id, object_id, size)
                     .await
             }
@@ -449,8 +455,8 @@ impl Repository {
     ) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.resolve_publish_intent(publish_id, blob_id).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.resolve_publish_intent(publish_id, blob_id).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.resolve_publish_intent(publish_id, blob_id).await,
         }
     }
 
@@ -461,48 +467,48 @@ impl Repository {
     ) -> S3Result<Vec<crate::storage::PublishIntentRow>> {
         match self {
             Self::Redb(repo) => repo.pending_publish_intents(older_than, limit).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.pending_publish_intents(older_than, limit).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.pending_publish_intents(older_than, limit).await,
         }
     }
 
     pub(crate) async fn clear_publish_intents(&self, publish_ids: &[String]) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.clear_publish_intents(publish_ids).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.clear_publish_intents(publish_ids).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.clear_publish_intents(publish_ids).await,
         }
     }
 
     pub(crate) async fn acquire_blob_refs(&self, items: &[(String, u64)]) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.acquire_blob_refs(items).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.acquire_blob_refs(items).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.acquire_blob_refs(items).await,
         }
     }
 
     pub(crate) async fn release_blob_refs(&self, ids: &[String]) -> S3Result<Vec<String>> {
         match self {
             Self::Redb(repo) => repo.release_blob_refs(ids).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.release_blob_refs(ids).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.release_blob_refs(ids).await,
         }
     }
 
     pub(crate) async fn claim_released_blob_rows(&self, ids: &[String]) -> S3Result<Vec<String>> {
         match self {
             Self::Redb(repo) => repo.claim_released_blob_rows(ids).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.claim_released_blob_rows(ids).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.claim_released_blob_rows(ids).await,
         }
     }
 
     pub(crate) async fn restore_released_blob_rows(&self, ids: &[String]) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.restore_released_blob_rows(ids).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.restore_released_blob_rows(ids).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.restore_released_blob_rows(ids).await,
         }
     }
 
@@ -510,24 +516,24 @@ impl Repository {
     pub(crate) async fn blob_ref_count(&self, id: &str) -> S3Result<i64> {
         match self {
             Self::Redb(repo) => repo.blob_ref_count(id).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.blob_ref_count(id).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.blob_ref_count(id).await,
         }
     }
 
     pub(crate) async fn blob_ref_counts(&self, ids: &[String]) -> S3Result<HashMap<String, i64>> {
         match self {
             Self::Redb(repo) => repo.blob_ref_counts(ids).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.blob_ref_counts(ids).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.blob_ref_counts(ids).await,
         }
     }
 
     pub(crate) async fn delete_released_blob_rows(&self, ids: &[String]) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.delete_released_blob_rows(ids).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.delete_released_blob_rows(ids).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.delete_released_blob_rows(ids).await,
         }
     }
 
@@ -537,8 +543,8 @@ impl Repository {
     ) -> S3Result<usize> {
         match self {
             Self::Redb(repo) => repo.reconcile_orphan_blobs(older_than).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.reconcile_orphan_blobs(older_than).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.reconcile_orphan_blobs(older_than).await,
         }
     }
 
@@ -548,8 +554,8 @@ impl Repository {
     ) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.upsert_multipart_upload_state(update).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.upsert_multipart_upload_state(update).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.upsert_multipart_upload_state(update).await,
         }
     }
 
@@ -572,8 +578,8 @@ impl Repository {
                 )
                 .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.list_multipart_uploads(
                     bucket,
                     prefix,
@@ -589,8 +595,8 @@ impl Repository {
     pub(crate) async fn get_bucket_upload_count(&self, bucket: &str) -> S3Result<u64> {
         match self {
             Self::Redb(repo) => repo.get_bucket_upload_count(bucket).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.get_bucket_upload_count(bucket).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.get_bucket_upload_count(bucket).await,
         }
     }
 
@@ -605,8 +611,8 @@ impl Repository {
                 repo.get_multipart_upload_state(bucket, key, upload_id)
                     .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.get_multipart_upload_state(bucket, key, upload_id)
                     .await
             }
@@ -625,8 +631,8 @@ impl Repository {
                 repo.delete_multipart_upload_state(bucket, key, upload_id)
                     .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.delete_multipart_upload_state(bucket, key, upload_id)
                     .await
             }
@@ -653,8 +659,8 @@ impl Repository {
                 )
                 .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.delete_multipart_upload_state_releasing_blobs(
                     bucket,
                     key,
@@ -672,8 +678,8 @@ impl Repository {
     ) -> S3Result<(String, Vec<String>)> {
         match self {
             Self::Redb(repo) => repo.complete_multipart_upload(completion).await,
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => repo.complete_multipart_upload(completion).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.complete_multipart_upload(completion).await,
         }
     }
 
@@ -692,8 +698,8 @@ impl Repository {
                 repo.set_multipart_part(bucket, key, upload_id, part_number, part, resolve)
                     .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.set_multipart_part(bucket, key, upload_id, part_number, part, resolve)
                     .await
             }
@@ -716,8 +722,8 @@ impl Repository {
                 repo.cas_update_multipart_content(bucket, key, upload_id, action)
                     .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.cas_update_multipart_content(bucket, key, upload_id, action)
                     .await
             }
@@ -745,8 +751,8 @@ impl Repository {
                 )
                 .await
             }
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(repo) => {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
                 repo.cas_update_multipart_content_and_resolve(
                     bucket, key, upload_id, publish_id, blob_id, action,
                 )

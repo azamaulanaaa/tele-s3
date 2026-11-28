@@ -1,0 +1,245 @@
+//! S3 metadata repository over one SQL database (SQLite or PostgreSQL).
+//!
+//! The schema comes from the SeaORM entities in [`entity`]. The code syncs it
+//! at start-up. The repository uses the same row types as the redb backend, so
+//! callers do not see which backend is active.
+//!
+//! # Connection settings
+//!
+//! The store opens `database_url`. A SQLite value is a filesystem path. A
+//! PostgreSQL value is a connection URL. Both backends use a pool of 16
+//! connections. SQLite also sets these options:
+//!
+//! - Journal mode: WAL. Readers do not block the writer.
+//! - Synchronous mode: NORMAL. This is the usual setting for WAL.
+//! - Busy timeout: 10 seconds. A writer waits this long for the write lock.
+//!
+//! # Writer serialization
+//!
+//! Every SQLite write starts with `BEGIN IMMEDIATE`. SQLite lets one write
+//! transaction change the file at a time. A deferred transaction would read
+//! before it writes. Two writers could then both read, and one would fail when
+//! it upgrades its lock. `BEGIN IMMEDIATE` takes the write lock before the
+//! condition check. Other writers wait in the busy timeout. This serializes
+//! writers in the same way as the redb backend.
+//!
+//! PostgreSQL has no `BEGIN IMMEDIATE`. Two writers could read the same latest
+//! row and then both insert a latest row. Every object write takes a
+//! transaction-level advisory lock on `bucket/key` before it reads the
+//! condition. [`crate::storage::lock_object_key`] does nothing on the other
+//! backends.
+//!
+//! # Size columns
+//!
+//! The public row types store `size` as `u32`. The entity fields use `i64`, so
+//! the PostgreSQL column is `BIGINT` and a 2 GiB object does not overflow a
+//! signed `INTEGER`. [`stored_size`] converts at this boundary and rejects a
+//! stored value above `u32::MAX`.
+
+use s3s::{S3Error, S3Result};
+use sea_orm::{DatabaseConnection, DbErr};
+use tracing::instrument;
+
+mod blobs;
+mod buckets;
+mod multipart;
+mod objects;
+
+pub(super) mod entity;
+
+pub(super) use super::{
+    MultipartCompletion, MultipartUploadStateUpdate, ObjectWrite, PutCondition,
+};
+
+/// S3 metadata repository over one SQL connection.
+pub(crate) struct Repository {
+    pub(super) db: DatabaseConnection,
+}
+
+impl Repository {
+    /// Open the repository and sync the SQL schema.
+    #[instrument(skip(db), level = "debug")]
+    pub(crate) async fn init(db: DatabaseConnection) -> anyhow::Result<Self> {
+        Self::sync_table(&db).await?;
+
+        Ok(Self { db })
+    }
+
+    #[instrument(skip(db), level = "debug", err)]
+    async fn sync_table(db: &DatabaseConnection) -> Result<(), DbErr> {
+        db.get_schema_registry(concat!(module_path!(), "::entity"))
+            .sync(db)
+            .await?;
+
+        Ok(())
+    }
+
+    /// The `size` columns are 32-bit. Reject anything larger instead of
+    /// silently truncating it with `as u32`.
+    pub(super) fn checked_size(size: u64) -> S3Result<u32> {
+        super::Repository::checked_size(size)
+    }
+}
+
+/// Convert a stored `BIGINT` size to the public `u32` type.
+///
+/// A value above `u32::MAX` cannot come from [`Repository::checked_size`]. It
+/// can only come from a row that another writer put in the database. Reject it
+/// instead of truncating it.
+pub(super) fn stored_size(size: i64) -> S3Result<u32> {
+    u32::try_from(size).map_err(|_| {
+        S3Error::internal_error(std::io::Error::other(format!(
+            "stored size {size} does not fit in u32"
+        )))
+    })
+}
+
+impl From<entity::bucket::Model> for crate::storage::BucketRow {
+    fn from(model: entity::bucket::Model) -> Self {
+        Self {
+            id: model.id,
+            region: model.region,
+            created_at: model.created_at,
+            versioning_status: model.versioning_status,
+        }
+    }
+}
+
+impl TryFrom<entity::object::Model> for crate::storage::ObjectRow {
+    type Error = S3Error;
+
+    fn try_from(model: entity::object::Model) -> S3Result<Self> {
+        Ok(Self {
+            bucket_id: model.bucket_id,
+            id: model.id,
+            version_id: model.version_id,
+            is_latest: model.is_latest,
+            is_delete_marker: model.is_delete_marker,
+            size: stored_size(model.size)?,
+            last_modified: model.last_modified,
+            content_type: model.content_type,
+            etag: model.etag,
+            user_metadata: model.user_metadata,
+            tags: model.tags,
+            checksums: model.checksums,
+            content: model.content,
+        })
+    }
+}
+
+impl From<entity::multipart_upload_state::Model> for crate::storage::MultipartUploadRow {
+    fn from(model: entity::multipart_upload_state::Model) -> Self {
+        Self {
+            bucket_id: model.bucket_id,
+            object_id: model.object_id,
+            upload_id: model.upload_id,
+            content_type: model.content_type,
+            user_metadata: model.user_metadata,
+            tags: model.tags,
+            content: model.content,
+        }
+    }
+}
+
+impl TryFrom<entity::publish_intent::Model> for crate::storage::PublishIntentRow {
+    type Error = S3Error;
+
+    fn try_from(model: entity::publish_intent::Model) -> S3Result<Self> {
+        Ok(Self {
+            publish_id: model.publish_id,
+            bucket_id: model.bucket_id,
+            object_id: model.object_id,
+            size: stored_size(model.size)?,
+            blob_id: model.blob_id,
+            created_at: model.created_at,
+            resolved_at: model.resolved_at,
+        })
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used, missing_docs)]
+
+    use sea_orm::{DbBackend, Schema, sea_query::PostgresQueryBuilder};
+
+    use super::entity;
+
+    /// Render the `CREATE TABLE` statement that schema sync sends to
+    /// PostgreSQL.
+    fn postgres_ddl<E: sea_orm::EntityTrait>(entity: E) -> String {
+        Schema::new(DbBackend::Postgres)
+            .create_table_from_entity(entity)
+            .to_string(PostgresQueryBuilder)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+
+    fn assert_has(sql: &str, needle: &str) {
+        assert!(sql.contains(needle), "missing {needle:?} in:\n{sql}");
+    }
+
+    #[test]
+    fn postgres_ddl_uses_bigint_for_every_size_column() {
+        let object = postgres_ddl(entity::object::Entity);
+        let blob = postgres_ddl(entity::blob::Entity);
+        let intent = postgres_ddl(entity::publish_intent::Entity);
+
+        for (table, sql) in [
+            ("s3_object", object.as_str()),
+            ("s3_blob", blob.as_str()),
+            ("s3_publish_intent", intent.as_str()),
+        ] {
+            assert_has(sql, "\"size\" bigint");
+            assert!(
+                !sql.contains("\"size\" integer"),
+                "{table} has a signed 32-bit size column:\n{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_ddl_uses_json_for_json_columns() {
+        let object = postgres_ddl(entity::object::Entity);
+        let multipart = postgres_ddl(entity::multipart_upload_state::Entity);
+
+        for column in ["user_metadata", "tags", "checksums", "content"] {
+            let needle = format!("\"{column}\" json");
+            assert!(
+                object.contains(&needle) || object.contains(&format!("\"{column}\" jsonb")),
+                "s3_object has no JSON column {column:?}:\n{object}"
+            );
+        }
+        for column in ["user_metadata", "tags", "content"] {
+            assert!(
+                multipart.contains(&format!("\"{column}\" json"))
+                    || multipart.contains(&format!("\"{column}\" jsonb")),
+                "s3_multipart_upload_state has no JSON column {column:?}:\n{multipart}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_ddl_keeps_the_composite_primary_keys() {
+        let object = postgres_ddl(entity::object::Entity);
+        let multipart = postgres_ddl(entity::multipart_upload_state::Entity);
+        let bucket = postgres_ddl(entity::bucket::Entity);
+        let blob = postgres_ddl(entity::blob::Entity);
+        let intent = postgres_ddl(entity::publish_intent::Entity);
+
+        assert_has(
+            &object,
+            "primary key (\"bucket_id\", \"id\", \"version_id\")",
+        );
+        assert_has(
+            &multipart,
+            "primary key (\"bucket_id\", \"object_id\", \"upload_id\")",
+        );
+        // A single-column key renders inline on its column.
+        assert_has(&bucket, "\"id\" varchar not null primary key");
+        assert_has(&blob, "\"id\" varchar not null primary key");
+        assert_has(&intent, "\"publish_id\" varchar not null primary key");
+    }
+}

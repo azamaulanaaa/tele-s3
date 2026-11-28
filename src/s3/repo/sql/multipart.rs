@@ -231,7 +231,7 @@ impl Repository {
     where
         F: FnOnce(&serde_json::Value) -> S3Result<Vec<String>> + Send + 'static,
     {
-        let txn = crate::storage::begin_immediate(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
 
@@ -298,7 +298,7 @@ impl Repository {
             release_ids,
         } = completion;
 
-        let txn = crate::storage::begin_immediate(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
 
@@ -368,7 +368,7 @@ impl Repository {
         const MAX_ATTEMPTS: usize = 8;
 
         for _ in 0..MAX_ATTEMPTS {
-            let txn = crate::storage::begin_immediate(&self.db)
+            let txn = crate::storage::begin_write(&self.db)
                 .await
                 .map_err(S3Error::internal_error)?;
 
@@ -512,7 +512,7 @@ impl Repository {
         const MAX_ATTEMPTS: usize = 8;
 
         for _ in 0..MAX_ATTEMPTS {
-            let txn = crate::storage::begin_immediate(&self.db)
+            let txn = crate::storage::begin_write(&self.db)
                 .await
                 .map_err(S3Error::internal_error)?;
 

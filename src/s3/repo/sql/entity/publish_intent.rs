@@ -60,8 +60,10 @@ pub(crate) struct Model {
     /// The key the object was written for.
     pub object_id: String,
     /// Declared object length. A later reconciler knows what size to
-    /// expect. It does not need a metadata row.
-    pub size: u32,
+    /// expect. It does not need a metadata row. The database column is
+    /// `BIGINT` on PostgreSQL, so the value is `i64` here and the public row
+    /// type keeps `u32`.
+    pub size: i64,
     /// The backend key that the write returned. It is `None` while the
     /// intent is pending. There is no key to record. That missing key is
     /// the entire problem this table exists for.

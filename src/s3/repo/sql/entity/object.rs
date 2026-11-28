@@ -12,7 +12,9 @@ pub(crate) struct Model {
     pub version_id: String,
     pub is_latest: bool,
     pub is_delete_marker: bool,
-    pub size: u32,
+    /// Object size in bytes. The database column is `BIGINT` on PostgreSQL.
+    /// The public row type keeps `u32` and converts at this boundary.
+    pub size: i64,
     pub last_modified: chrono::DateTime<chrono::Utc>,
     pub content_type: Option<String>,
     pub etag: Option<String>,

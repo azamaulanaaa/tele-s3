@@ -17,12 +17,12 @@ use super::{DEFAULT_DC, KNOWN_DC_OPTIONS, PeerSubtype, SessionStorageError};
 
 mod entity;
 
-/// Telegram MTProto session state over one SQLite database.
-pub(crate) struct SqliteSession {
+/// Telegram MTProto session state over one SQL database.
+pub(crate) struct SqlSession {
     inner: DatabaseConnection,
 }
 
-impl SqliteSession {
+impl SqlSession {
     #[instrument(skip(connection), level = "debug", err)]
     pub(super) async fn init(connection: DatabaseConnection) -> Result<Self, SessionStorageError> {
         Self::sync_table(&connection).await?;
@@ -61,13 +61,13 @@ impl SqliteSession {
                 tokio::task::block_in_place(|| handle.block_on(future))
             }
             _ => Err(SessionStorageError::IO(std::io::Error::other(
-                "the SQLite session store needs a multi-thread Tokio runtime",
+                "the SQL session store needs a multi-thread Tokio runtime",
             ))),
         }
     }
 }
 
-impl Deref for SqliteSession {
+impl Deref for SqlSession {
     type Target = DatabaseConnection;
 
     fn deref(&self) -> &Self::Target {
@@ -75,7 +75,7 @@ impl Deref for SqliteSession {
     }
 }
 
-impl Session for SqliteSession {
+impl Session for SqlSession {
     type Error = SessionStorageError;
 
     #[instrument(skip(self), level = "debug", ret)]
@@ -102,7 +102,7 @@ impl Session for SqliteSession {
     #[instrument(skip(self), level = "debug")]
     fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let txn = crate::storage::begin_immediate(&self.inner).await?;
+            let txn = crate::storage::begin_write(&self.inner).await?;
 
             let _ = entity::dc_home::Entity::delete_many().exec(&txn).await?;
             let _ = entity::dc_home::ActiveModel { dc_id: Set(dc_id) }
@@ -182,7 +182,7 @@ impl Session for SqliteSession {
     fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
         let dc_option = dc_option.clone();
         Box::pin(async move {
-            let txn = crate::storage::begin_immediate(&self.inner).await?;
+            let txn = crate::storage::begin_write(&self.inner).await?;
 
             entity::dc_option::Entity::delete_many()
                 .filter(entity::dc_option::Column::DcId.eq(dc_option.id))
@@ -290,7 +290,7 @@ impl Session for SqliteSession {
 
             let hash = peer.auth().map(grammers_session::types::PeerAuth::hash);
 
-            let txn = crate::storage::begin_immediate(&self.inner).await?;
+            let txn = crate::storage::begin_write(&self.inner).await?;
 
             entity::peer_info::Entity::delete_many()
                 .filter(
@@ -349,7 +349,7 @@ impl Session for SqliteSession {
         update_state: UpdateState,
     ) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let txn = crate::storage::begin_immediate(&self.inner).await?;
+            let txn = crate::storage::begin_write(&self.inner).await?;
 
             match update_state {
                 UpdateState::All(updates_state) => {
@@ -461,14 +461,14 @@ mod tests {
     use super::*;
     use sea_orm::Database;
 
-    async fn session() -> SqliteSession {
+    async fn session() -> SqlSession {
         let url = format!(
             "sqlite:file:session-{}?mode=memory&cache=shared",
             uuid::Uuid::new_v4()
         );
         let db = Database::connect(&url).await.expect("connect");
 
-        SqliteSession::init(db).await.expect("init")
+        SqlSession::init(db).await.expect("init")
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

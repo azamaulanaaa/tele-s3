@@ -4,19 +4,19 @@ use grammers_session::{BoxFuture, Session};
 use tracing::instrument;
 
 mod redb;
-#[cfg(feature = "sqlite")]
-mod sqlite;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod sql;
 
 use redb::RedbSession;
-#[cfg(feature = "sqlite")]
-use sqlite::SqliteSession;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+use sql::SqlSession;
 
 /// A failure in the Telegram session store.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SessionStorageError {
     #[error("Store : {0}")]
     Store(#[from] crate::storage::StoreError),
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
     #[error("SeaOrm : {0}")]
     SeaOrm(#[from] sea_orm::DbErr),
     #[error("IO : {0}")]
@@ -131,8 +131,8 @@ const KNOWN_DC_OPTIONS: [grammers_session::types::DcOption; 5] = [
 /// Telegram MTProto session state over the selected metadata store.
 pub(super) enum SessionStorage {
     Redb(RedbSession),
-    #[cfg(feature = "sqlite")]
-    Sqlite(SqliteSession),
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    Sql(SqlSession),
 }
 
 impl SessionStorage {
@@ -144,9 +144,9 @@ impl SessionStorage {
             crate::storage::MetadataStore::Redb(store) => {
                 Ok(Self::Redb(RedbSession::init(store).await?))
             }
-            #[cfg(feature = "sqlite")]
-            crate::storage::MetadataStore::Sqlite(db) => {
-                Ok(Self::Sqlite(SqliteSession::init((*db).clone()).await?))
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            crate::storage::MetadataStore::Sql(db) => {
+                Ok(Self::Sql(SqlSession::init((*db).clone()).await?))
             }
         }
     }
@@ -158,16 +158,16 @@ impl Session for SessionStorage {
     fn home_dc_id(&self) -> Result<i32, Self::Error> {
         match self {
             Self::Redb(session) => session.home_dc_id(),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(session) => session.home_dc_id(),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(session) => session.home_dc_id(),
         }
     }
 
     fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, Result<(), Self::Error>> {
         match self {
             Self::Redb(session) => session.set_home_dc_id(dc_id),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(session) => session.set_home_dc_id(dc_id),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(session) => session.set_home_dc_id(dc_id),
         }
     }
 
@@ -177,8 +177,8 @@ impl Session for SessionStorage {
     ) -> Result<Option<grammers_session::types::DcOption>, Self::Error> {
         match self {
             Self::Redb(session) => session.dc_option(dc_id),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(session) => session.dc_option(dc_id),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(session) => session.dc_option(dc_id),
         }
     }
 
@@ -188,8 +188,8 @@ impl Session for SessionStorage {
     ) -> BoxFuture<'_, Result<(), Self::Error>> {
         match self {
             Self::Redb(session) => session.set_dc_option(dc_option),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(session) => session.set_dc_option(dc_option),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(session) => session.set_dc_option(dc_option),
         }
     }
 
@@ -199,8 +199,8 @@ impl Session for SessionStorage {
     ) -> BoxFuture<'_, Result<Option<grammers_session::types::PeerInfo>, Self::Error>> {
         match self {
             Self::Redb(session) => session.peer(peer),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(session) => session.peer(peer),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(session) => session.peer(peer),
         }
     }
 
@@ -210,8 +210,8 @@ impl Session for SessionStorage {
     ) -> BoxFuture<'_, Result<(), Self::Error>> {
         match self {
             Self::Redb(session) => session.cache_peer(peer),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(session) => session.cache_peer(peer),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(session) => session.cache_peer(peer),
         }
     }
 
@@ -220,8 +220,8 @@ impl Session for SessionStorage {
     ) -> BoxFuture<'_, Result<grammers_session::types::UpdatesState, Self::Error>> {
         match self {
             Self::Redb(session) => session.updates_state(),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(session) => session.updates_state(),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(session) => session.updates_state(),
         }
     }
 
@@ -231,8 +231,8 @@ impl Session for SessionStorage {
     ) -> BoxFuture<'_, Result<(), Self::Error>> {
         match self {
             Self::Redb(session) => session.set_update_state(update_state),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(session) => session.set_update_state(update_state),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(session) => session.set_update_state(update_state),
         }
     }
 }

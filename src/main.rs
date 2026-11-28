@@ -495,7 +495,7 @@ async fn main() -> anyhow::Result<()> {
         warning.emit();
     }
 
-    let store = MetadataStore::open(config.database_backend, &config.database_path).await?;
+    let store = MetadataStore::open(config.database_backend, &config.database_url).await?;
 
     // Sanitized once, here, so the backend and the admin endpoints share the
     // limits actually in force.
@@ -673,7 +673,7 @@ mod tests {
             api_hash: "api-hash".to_string(),
             bot_token: "12345:bot-token".to_string(),
             username: "tele_s3_channel".to_string(),
-            database_path: "storage.redb".to_string(),
+            database_url: "storage.redb".to_string(),
             database_backend: tele_s3::storage::DatabaseBackend::Redb,
             listen_port: 8000,
             auth_access_key: "access-key".to_string(),
@@ -707,7 +707,7 @@ mod tests {
         let mut config = sample_config();
         config.api_hash = SENTINELS[2].to_string();
         config.bot_token = SENTINELS[3].to_string();
-        config.database_path = SENTINELS[4].to_string();
+        config.database_url = SENTINELS[4].to_string();
         config.auth_access_key = SENTINELS[0].to_string();
         config.auth_secret_key = SENTINELS[1].to_string();
 
@@ -740,7 +740,7 @@ mod tests {
                 "auth_secret_key",
                 "api_hash",
                 "bot_token",
-                "database_path",
+                "database_url",
                 "password",
                 "secret",
                 "token",

@@ -32,6 +32,28 @@ const OBJECT_VERSION_COLUMNS: [entity::object::Column; 7] = [
     entity::object::Column::Etag,
 ];
 
+/// One projected list row. The stored size is `BIGINT` and converts to the
+/// public `u32` at this boundary.
+#[derive(sea_orm::FromQueryResult)]
+struct SqlObjectListRow {
+    id: String,
+    size: i64,
+    last_modified: chrono::DateTime<chrono::Utc>,
+}
+
+/// One projected version row. The stored size is `BIGINT` and converts to the
+/// public `u32` at this boundary.
+#[derive(sea_orm::FromQueryResult)]
+struct SqlObjectVersionRow {
+    id: String,
+    version_id: String,
+    is_latest: bool,
+    is_delete_marker: bool,
+    size: i64,
+    last_modified: chrono::DateTime<chrono::Utc>,
+    etag: Option<String>,
+}
+
 /// Match the keys under `prefix`. The comparison is case-sensitive and
 /// includes keys after the largest Unicode scalar value.
 fn prefix_matches(column: entity::object::Column, prefix: &str) -> sea_orm::sea_query::SimpleExpr {
@@ -77,7 +99,7 @@ impl Repository {
             .map_err(S3Error::internal_error)?
             .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey))?;
 
-        Ok(m.into())
+        m.try_into()
     }
 
     /// Atomic compare-and-swap object write.
@@ -92,7 +114,7 @@ impl Repository {
         data: ObjectWrite,
         condition: PutCondition,
     ) -> S3Result<String> {
-        let txn = crate::storage::begin_immediate(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
 
@@ -125,7 +147,7 @@ impl Repository {
         data: ObjectWrite,
         condition: PutCondition,
     ) -> S3Result<String> {
-        let txn = crate::storage::begin_immediate(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
         let blob_size = data.size;
@@ -164,6 +186,14 @@ impl Repository {
         data: ObjectWrite,
         condition: PutCondition,
     ) -> S3Result<String> {
+        // PostgreSQL does not make two readers wait. Take the per-key lock
+        // before the condition read, so the read and the insert see one
+        // writer at a time. This is a no-op on SQLite, which already holds a
+        // database-wide write lock.
+        crate::storage::lock_object_key(txn, &bucket, &key)
+            .await
+            .map_err(S3Error::internal_error)?;
+
         let bucket_model = Self::get_bucket_txn(txn, &bucket).await?;
         let versioning = bucket_model.versioning_status.clone();
 
@@ -252,7 +282,7 @@ impl Repository {
                 version_id: Set(version_id.clone()),
                 is_latest: Set(true),
                 is_delete_marker: Set(false),
-                size: Set(Self::checked_size(data.size)?),
+                size: Set(i64::from(Self::checked_size(data.size)?)),
                 last_modified: Set(now),
                 content_type: Set(data.content_type),
                 etag: Set(data.etag),
@@ -306,7 +336,7 @@ impl Repository {
                 version_id: Set(version_id.clone()),
                 is_latest: Set(true),
                 is_delete_marker: Set(false),
-                size: Set(Self::checked_size(data.size)?),
+                size: Set(i64::from(Self::checked_size(data.size)?)),
                 last_modified: Set(now),
                 content_type: Set(data.content_type),
                 etag: Set(data.etag),
@@ -340,7 +370,7 @@ impl Repository {
                 version_id: Set(version_id.clone()),
                 is_latest: Set(true),
                 is_delete_marker: Set(false),
-                size: Set(Self::checked_size(data.size)?),
+                size: Set(i64::from(Self::checked_size(data.size)?)),
                 last_modified: Set(now),
                 content_type: Set(data.content_type),
                 etag: Set(data.etag),
@@ -425,7 +455,10 @@ impl Repository {
         bucket: &str,
         key: &str,
     ) -> S3Result<Option<ObjectRow>> {
-        Ok(self.get_latest_model(bucket, key).await?.map(Into::into))
+        self.get_latest_model(bucket, key)
+            .await?
+            .map(TryInto::try_into)
+            .transpose()
     }
 
     #[instrument(skip(self, data), level = "debug", err)]
@@ -435,7 +468,11 @@ impl Repository {
         key: String,
         data: ObjectWrite,
     ) -> S3Result<String> {
-        let txn = crate::storage::begin_immediate(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
+
+        crate::storage::lock_object_key(&txn, &bucket, &key)
             .await
             .map_err(S3Error::internal_error)?;
 
@@ -476,7 +513,7 @@ impl Repository {
             return Err(S3Error::new(S3ErrorCode::NoSuchKey));
         }
 
-        Ok(m.into())
+        m.try_into()
     }
 
     /// Versioned delete.
@@ -491,7 +528,11 @@ impl Repository {
         key: &str,
         version_id: Option<&str>,
     ) -> S3Result<(Option<ObjectRow>, bool)> {
-        let txn = crate::storage::begin_immediate(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
+
+        crate::storage::lock_object_key(&txn, bucket, key)
             .await
             .map_err(S3Error::internal_error)?;
 
@@ -563,7 +604,7 @@ impl Repository {
                 }
             }
 
-            Ok((Some(model.into()), false))
+            Ok((Some(model.try_into()?), false))
         } else {
             let bucket_model = Self::get_bucket_txn(txn, bucket).await?;
             let status = bucket_model.versioning_status;
@@ -583,7 +624,7 @@ impl Repository {
                         .exec(txn)
                         .await
                         .map_err(S3Error::internal_error)?;
-                    Ok((Some(model.into()), false))
+                    Ok((Some(model.try_into()?), false))
                 } else {
                     // No such key. S3 delete is idempotent.
                     Ok((None, false))
@@ -635,7 +676,7 @@ impl Repository {
                         ))
                     })?;
 
-                Ok((Some(marker_model.into()), true))
+                Ok((Some(marker_model.try_into()?), true))
             }
         }
     }
@@ -752,12 +793,20 @@ impl Repository {
         .select_only()
         .columns(LIST_OBJECT_COLUMNS)
         .limit(Some(limit))
-        .into_model::<ObjectListRow>()
+        .into_model::<SqlObjectListRow>()
         .all(&self.db)
         .await
         .map_err(S3Error::internal_error)?;
 
-        Ok(rows)
+        rows.into_iter()
+            .map(|row| {
+                Ok(ObjectListRow {
+                    id: row.id,
+                    size: super::stored_size(row.size)?,
+                    last_modified: row.last_modified,
+                })
+            })
+            .collect()
     }
 
     /// Build the bounded page query for [`Self::list_object_versions`].
@@ -845,18 +894,27 @@ impl Repository {
         let page = query
             .select_only()
             .columns(OBJECT_VERSION_COLUMNS)
-            .into_model::<ObjectVersionRow>()
+            .into_model::<SqlObjectVersionRow>()
             .all(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
 
         let mut versions = Vec::new();
         let mut delete_markers = Vec::new();
-        for m in page {
-            if m.is_delete_marker {
-                delete_markers.push(m);
+        for row in page {
+            let row = ObjectVersionRow {
+                id: row.id,
+                version_id: row.version_id,
+                is_latest: row.is_latest,
+                is_delete_marker: row.is_delete_marker,
+                size: super::stored_size(row.size)?,
+                last_modified: row.last_modified,
+                etag: row.etag,
+            };
+            if row.is_delete_marker {
+                delete_markers.push(row);
             } else {
-                versions.push(m);
+                versions.push(row);
             }
         }
 

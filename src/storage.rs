@@ -1,8 +1,9 @@
 //! Shared metadata store.
 //!
-//! A [`MetadataStore`](crate::storage::MetadataStore) owns one database file. It is either a redb file or a
-//! SQLite file. The S3 repository and the Telegram session store both clone the
-//! same handle. A clone is cheap.
+//! A [`MetadataStore`](crate::storage::MetadataStore) owns one database. It is
+//! either a redb file or a SQL database (SQLite or PostgreSQL). The S3
+//! repository and the Telegram session store both clone the same handle. A
+//! clone is cheap.
 //!
 //! redb is synchronous. The S3 repository wraps every redb operation in
 //! [`tokio::task::spawn_blocking`]. The code never holds a transaction across
@@ -17,11 +18,17 @@ use std::{path::Path, sync::Arc};
 #[cfg(feature = "sqlite")]
 use std::time::Duration;
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 use sea_orm::{
-    ConnectOptions, Database as SeaOrmDatabase, DatabaseConnection, DatabaseTransaction, DbErr,
-    SqliteTransactionMode, TransactionOptions, TransactionTrait,
+    ConnectOptions, Database as SeaOrmDatabase, DatabaseConnection, DatabaseTransaction, DbBackend,
+    DbErr, TransactionTrait,
 };
+
+#[cfg(feature = "postgres")]
+use sea_orm::ConnectionTrait;
+
+#[cfg(feature = "sqlite")]
+use sea_orm::{SqliteTransactionMode, TransactionOptions};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -274,17 +281,20 @@ pub enum DatabaseBackend {
     Redb,
     /// The SQLite backend. The build must include the `sqlite` feature.
     Sqlite,
+    /// The PostgreSQL backend. The build must include the `postgres` feature.
+    Postgres,
 }
 
 impl DatabaseBackend {
     /// Parse a backend name.
     ///
-    /// The parser ignores case and surrounding whitespace. It returns `None`
-    /// for an unknown name.
+    /// The parser ignores case and surrounding whitespace. It accepts
+    /// `postgres` and `postgresql`. It returns `None` for an unknown name.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "redb" => Some(Self::Redb),
             "sqlite" => Some(Self::Sqlite),
+            "postgres" | "postgresql" => Some(Self::Postgres),
             _ => None,
         }
     }
@@ -294,6 +304,7 @@ impl DatabaseBackend {
         match self {
             Self::Redb => "redb",
             Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
         }
     }
 }
@@ -302,22 +313,31 @@ impl DatabaseBackend {
 #[cfg(feature = "sqlite")]
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The connection pool size for SQLite. Readers can use every connection.
-#[cfg(feature = "sqlite")]
-const SQLITE_MAX_CONNECTIONS: u32 = 16;
+/// The connection pool size for a SQL backend. Readers can use every
+/// connection.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+const SQL_MAX_CONNECTIONS: u32 = 16;
+
+/// Build the connection options that both SQL backends share.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn sql_connect_options(url: String) -> ConnectOptions {
+    let mut options = ConnectOptions::new(url);
+    options
+        .max_connections(SQL_MAX_CONNECTIONS)
+        .min_connections(1);
+
+    options
+}
 
 /// Build SQLite connection options for `url`.
 #[cfg(feature = "sqlite")]
 fn sqlite_connect_options(url: String) -> ConnectOptions {
-    let mut options = ConnectOptions::new(url);
-    options
-        .max_connections(SQLITE_MAX_CONNECTIONS)
-        .min_connections(1)
-        .map_sqlx_sqlite_opts(|opts| {
-            opts.journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(SQLITE_BUSY_TIMEOUT)
-                .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Normal)
-        });
+    let mut options = sql_connect_options(url);
+    options.map_sqlx_sqlite_opts(|opts| {
+        opts.journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(SQLITE_BUSY_TIMEOUT)
+            .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Normal)
+    });
 
     options
 }
@@ -328,7 +348,7 @@ fn sqlite_connect_options(url: String) -> ConnectOptions {
 /// read, and one fails when it upgrades its lock. `BEGIN IMMEDIATE` takes the
 /// lock before the first statement, so writers wait in the busy timeout instead.
 #[cfg(feature = "sqlite")]
-pub(crate) async fn begin_immediate(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
+async fn begin_immediate(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
     db.begin_with_options(TransactionOptions {
         sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
         ..TransactionOptions::default()
@@ -336,27 +356,78 @@ pub(crate) async fn begin_immediate(db: &DatabaseConnection) -> Result<DatabaseT
     .await
 }
 
+/// Start a write transaction for the connection's backend.
+///
+/// SQLite uses `BEGIN IMMEDIATE`, so the write lock is held before the first
+/// statement. PostgreSQL uses a plain transaction. Its writers serialize on
+/// [`lock_object_key`] instead of on the transaction itself.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) async fn begin_write(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
+    #[cfg(feature = "sqlite")]
+    if db.get_database_backend() == DbBackend::Sqlite {
+        return begin_immediate(db).await;
+    }
+
+    db.begin().await
+}
+
+/// Serialize writers for one object key on PostgreSQL.
+///
+/// A plain PostgreSQL transaction does not prevent two writers from reading
+/// the same latest row and then both inserting a latest row. A transaction
+/// advisory lock makes the second writer wait until the first commits. The
+/// lock key is a hash of `bucket/key`, so unrelated keys still run in
+/// parallel. SQLite already holds a database-wide write lock, so this function
+/// does nothing there.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) async fn lock_object_key(
+    txn: &DatabaseTransaction,
+    bucket: &str,
+    key: &str,
+) -> Result<(), DbErr> {
+    #[cfg(feature = "postgres")]
+    if txn.get_database_backend() == DbBackend::Postgres {
+        let object = format!("{bucket}/{key}");
+        txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            [object.into()],
+        ))
+        .await?;
+
+        return Ok(());
+    }
+
+    let _ = (txn, bucket, key);
+    Ok(())
+}
+
 /// The process-level metadata store handle.
 ///
 /// The S3 repository and the Telegram session store share one handle. A redb
-/// and a SQLite file are separate stores. The code does not move data from one
-/// backend to the other.
+/// file, a SQLite file, and a PostgreSQL database are separate stores. The
+/// code does not move data from one backend to the other.
 #[derive(Clone, Debug)]
 pub enum MetadataStore {
     /// A redb database file.
     Redb(Store),
-    /// A SeaORM connection to a SQLite database file.
-    #[cfg(feature = "sqlite")]
-    Sqlite(Arc<DatabaseConnection>),
+    /// A SeaORM connection to a SQLite or PostgreSQL database.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    Sql(Arc<DatabaseConnection>),
 }
 
 impl MetadataStore {
-    /// Open the metadata store for `backend` at `path`. The code creates the
-    /// file when it does not exist.
-    pub async fn open(backend: DatabaseBackend, path: impl AsRef<Path>) -> anyhow::Result<Self> {
+    /// Open the metadata store for `backend` at `url`.
+    ///
+    /// A redb or SQLite value is a filesystem path. The code creates the file
+    /// when it does not exist. A PostgreSQL value is a connection URL.
+    pub async fn open(backend: DatabaseBackend, url: impl AsRef<str>) -> anyhow::Result<Self> {
+        let url = url.as_ref();
         match backend {
-            DatabaseBackend::Redb => Ok(Self::Redb(Store::open(path)?)),
-            DatabaseBackend::Sqlite => Self::open_sqlite(path.as_ref()).await,
+            DatabaseBackend::Redb => Ok(Self::Redb(Store::open(url)?)),
+            DatabaseBackend::Sqlite | DatabaseBackend::Postgres => {
+                Self::open_sql(backend, url).await
+            }
         }
     }
 
@@ -373,24 +444,51 @@ impl MetadataStore {
         let url = format!("sqlite:file:memdb-{name}?mode=memory&cache=shared");
         let db = SeaOrmDatabase::connect(sqlite_connect_options(url)).await?;
 
-        Ok(Self::Sqlite(Arc::new(db)))
+        Ok(Self::Sql(Arc::new(db)))
+    }
+
+    /// Open a SQL backend at `url`.
+    async fn open_sql(backend: DatabaseBackend, url: &str) -> anyhow::Result<Self> {
+        match backend {
+            DatabaseBackend::Sqlite => Self::open_sqlite(url).await,
+            DatabaseBackend::Postgres => Self::open_postgres(url).await,
+            DatabaseBackend::Redb => {
+                anyhow::bail!("the redb backend does not open a SQL connection")
+            }
+        }
     }
 
     #[cfg(feature = "sqlite")]
-    async fn open_sqlite(path: &Path) -> anyhow::Result<Self> {
-        let path_text = path.to_string_lossy();
-        let url = format!("sqlite://{path_text}?mode=rwc");
+    async fn open_sqlite(path: &str) -> anyhow::Result<Self> {
+        let url = format!("sqlite://{path}?mode=rwc");
         let db = SeaOrmDatabase::connect(sqlite_connect_options(url))
             .await
-            .map_err(|err| anyhow::anyhow!("open SQLite database {path_text:?}: {err}"))?;
+            .map_err(|err| anyhow::anyhow!("open SQLite database {path:?}: {err}"))?;
 
-        Ok(Self::Sqlite(Arc::new(db)))
+        Ok(Self::Sql(Arc::new(db)))
     }
 
     #[cfg(not(feature = "sqlite"))]
-    async fn open_sqlite(_path: &Path) -> anyhow::Result<Self> {
+    async fn open_sqlite(_path: &str) -> anyhow::Result<Self> {
         anyhow::bail!(
             "database backend \"sqlite\" is not available: this build has no \"sqlite\" feature"
+        )
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn open_postgres(url: &str) -> anyhow::Result<Self> {
+        // Do not put the URL in the error: it can hold a password.
+        let db = SeaOrmDatabase::connect(sql_connect_options(url.to_string()))
+            .await
+            .map_err(|err| anyhow::anyhow!("open PostgreSQL database: {err}"))?;
+
+        Ok(Self::Sql(Arc::new(db)))
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    async fn open_postgres(_url: &str) -> anyhow::Result<Self> {
+        anyhow::bail!(
+            "database backend \"postgres\" is not available: this build has no \"postgres\" feature"
         )
     }
 }
@@ -741,13 +839,18 @@ mod tests {
             DatabaseBackend::parse(" SQLITE "),
             Some(DatabaseBackend::Sqlite)
         );
-        assert_eq!(DatabaseBackend::parse("postgres"), None);
+        assert_eq!(
+            DatabaseBackend::parse("PostgreSQL"),
+            Some(DatabaseBackend::Postgres)
+        );
+        assert_eq!(DatabaseBackend::parse("mongo"), None);
     }
 
     #[test]
     fn backend_names_render() {
         assert_eq!(DatabaseBackend::Redb.as_str(), "redb");
         assert_eq!(DatabaseBackend::Sqlite.as_str(), "sqlite");
+        assert_eq!(DatabaseBackend::Postgres.as_str(), "postgres");
     }
 
     #[cfg(not(feature = "sqlite"))]
@@ -759,6 +862,18 @@ mod tests {
 
         let message = error.to_string();
         assert!(message.contains("sqlite"), "{message}");
+        assert!(message.contains("feature"), "{message}");
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    #[tokio::test]
+    async fn the_postgres_backend_names_the_missing_feature() {
+        let error = MetadataStore::open(DatabaseBackend::Postgres, "postgres://localhost/tele_s3")
+            .await
+            .expect_err("the build has no PostgreSQL feature");
+
+        let message = error.to_string();
+        assert!(message.contains("postgres"), "{message}");
         assert!(message.contains("feature"), "{message}");
     }
 }
