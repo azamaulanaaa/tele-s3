@@ -76,6 +76,12 @@ else
 fi
 run_step "mise tools install" 'cd /workspace && mise install'
 
+# Every tool in mise.toml must install. A cached base can keep an install
+# record without the tool. Stop before the checks run.
+# shellcheck disable=SC2016
+run_step "mise tools check" \
+  'cd /workspace && missing="$(mise ls --missing)"; if [[ -n "$missing" ]]; then printf "%s\n" "$missing" >&2; echo "error: the mise tools are missing." >&2; exit 1; fi'
+
 # The local pack build keeps its image small. The remote cache path
 # keeps the cache for the next machine.
 if [[ -z "$cache_dir" ]]; then
@@ -84,13 +90,21 @@ fi
 
 run_step "git safe directory" 'git config --global --add safe.directory /workspace'
 
-# The profile file covers login shells. The links cover other shell shapes.
+# The profile file covers login shells. It names the mise data directory,
+# because a shim reads MISE_DATA_DIR to find its tool. Without the name, a
+# shim reads the default data directory and finds no tool.
 # shellcheck disable=SC2016
-run_step "mise PATH setup" \
-  'shim_dir="${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims"; mkdir -p /etc/profile.d; printf "export PATH=\"%s:\$PATH\"\n" "$shim_dir" > /etc/profile.d/mise.sh'
+run_step "mise profile file" \
+  'mise_data="${MISE_DATA_DIR:-$HOME/.local/share/mise}"; mkdir -p /etc/profile.d; printf "export MISE_DATA_DIR=\"%s\"\nexport PATH=\"%s/shims:\$PATH\"\n" "$mise_data" "$mise_data" > /etc/profile.d/mise.sh'
+# Link each shim into /usr/local/bin. Stop when a shim is dangling or does
+# not run. A silent skip hides a tool that did not install.
 # shellcheck disable=SC2016
 run_step "mise shim links" \
-  'shim_dir="${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims"; for shim in "$shim_dir"/*; do [ -e "$shim" ] || continue; ln -sf "$shim" "/usr/local/bin/$(basename "$shim")"; done'
+  'shim_dir="${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims"; shopt -s nullglob; shims=("$shim_dir"/*); if ((${#shims[@]} == 0)); then echo "error: the mise shim directory is empty: $shim_dir" >&2; exit 1; fi; for shim in "${shims[@]}"; do if [[ ! -e "$shim" ]]; then echo "error: the mise shim is dangling: $shim" >&2; exit 1; fi; link="/usr/local/bin/$(basename "$shim")"; ln -sfn "$shim" "$link"; if [[ ! -x "$link" ]]; then echo "error: the mise shim does not run: $link" >&2; exit 1; fi; done'
+
+# Flush the guest page cache. The client publishes the cache disk after
+# init, and an abrupt stop discards data that is not on the disk.
+run_step "disk sync" 'sync'
 
 echo "init complete"
 echo "smolvm-init-mode=${init_mode}"
