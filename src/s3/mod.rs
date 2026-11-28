@@ -91,6 +91,11 @@ fn intent_disposition(outcome: &Result<ReclaimOutcome, BackendError>) -> IntentD
 
 impl<B: Backend> TeleS3<B> {
     /// Initialize the S3 service with a backend and store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the metadata repository does not initialize.
+    /// The error is fatal. The service is not created.
     #[instrument(skip(backend, store), level = "debug", err)]
     pub async fn init(backend: B, store: MetadataStore) -> anyhow::Result<Self> {
         let repo = repo::Repository::init(store).await?;
@@ -201,6 +206,13 @@ impl<B: Backend> TeleS3<B> {
     /// Reconcile blob rows that no object version and no in-progress multipart upload references.
     ///
     /// Run this once at start-up, before the service accepts traffic. The pass has bounds and never fails fatally. The code skips an oversized database with a warning. The reconciler does not become an unbounded scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a metadata store read fails.
+    /// Returns an error when the deletion of orphan rows fails.
+    /// The failure is not fatal. The caller logs the error and continues start-up.
+    /// The pass does not change publish intents.
     pub async fn reconcile_orphan_blobs(&self) -> S3Result<usize> {
         // Anything younger than this may still belong to a write that has
         // not finished publishing.
@@ -226,6 +238,16 @@ impl<B: Backend> TeleS3<B> {
     /// The pass has a bound on every axis. The code examines at most `PUBLISH_INTENT_SWEEP_BATCH` intents. Each costs the backend one bounded lookup. No transaction spans the pass. Every statement is its own short implicit transaction. The pass never blocks writers for the length of a sweep. An intent clears only when `IntentDisposition::Clear` says its publish is settled. A `ReclaimFailed` or an unanswered reclaim leaves the row pending. The next pass tries again.
     ///
     /// The function returns the number of intents cleared. The code logs a backend failure on one intent. The pass continues. One unreachable publish must not strand every other intent behind it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the metadata store cannot read pending intents.
+    /// Returns an error when the metadata store cannot clear intents.
+    /// These failures are not fatal. The caller logs the error and continues start-up.
+    ///
+    /// A backend reclaim failure does not return an error.
+    /// The code logs the failure. The intent stays pending for the next pass.
+    /// An unconfirmed publish also leaves its intent pending.
     pub async fn reconcile_publish_intents(&self) -> S3Result<usize> {
         let now = chrono::Local::now().to_utc();
         // Anything younger than this may belong to a write that has not

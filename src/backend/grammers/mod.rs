@@ -899,6 +899,15 @@ impl Grammers {
     }
 
     /// Connect to Telegram and build the backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when session storage does not initialize.
+    /// Returns an error when the authorization check fails.
+    /// Returns an error when sign-in fails.
+    /// Returns an error when peer resolution fails.
+    /// Returns an error when the username has no usable peer.
+    /// Every error is fatal. The backend is not created.
     #[instrument(skip(config), level = "debug", err)]
     pub async fn init(config: GrammersConfig) -> anyhow::Result<Self> {
         let limits = config.limits.sanitized();
