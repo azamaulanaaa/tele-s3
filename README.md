@@ -309,13 +309,13 @@ Blob ref-counting keeps shared slices (e.g. `UploadPartCopy` ranges, `CopyObject
 ## Development
 
 ```bash
-cargo test --all-targets --all-features --locked # 224 lib + 44 main + 37 aws + 2 conditional + 3 presigned (per CI in `.github/workflows/ci.yml`)
+cargo test --all-targets --all-features --locked # 225 lib + 44 main + 37 aws + 2 conditional + 3 presigned (per CI in `.github/workflows/ci.yml`)
 cargo test --test presigned -- --nocapture # presigned generation only (no endpoint)
 ```
 
 `tests/config.rs` provides a `config::<N,M>()` helper that spins an in-memory `TeleS3<Memory<N,M>>` + `s3s_aws::Client` for integration tests — no real Telegram or network needed. Each test gets its own isolated in-memory metadata store.
 
-The redb store is synchronous. Repository methods remain `async` and run redb work through `tokio::task::spawn_blocking`. The code never holds a redb transaction across an `.await`. The SQLite backend uses SeaORM and its own connection pool. `src/s3/repo/parity.rs` runs the same public repository operations against both backends.
+The redb store is synchronous. Repository methods remain `async` and run redb work through `tokio::task::spawn_blocking`. The code never holds a redb transaction across an `.await`. The SQLite backend uses SeaORM and its own connection pool. It sets WAL journal mode, `synchronous=NORMAL`, a 10-second busy timeout, and 16 connections. Every SQLite write starts with `BEGIN IMMEDIATE`, so writers queue for the write lock and do not fail with `SQLITE_BUSY`. `src/s3/repo/parity.rs` runs the same public repository operations against both backends, including concurrent write tests.
 
 The default build includes SQLite. `cargo build --no-default-features` builds a redb-only binary. In that build, `database_backend = "sqlite"` fails at start-up and names the missing feature.
 

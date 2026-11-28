@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - (**storage**) add an optional SQLite metadata backend. redb remains the default.
 - (**config**) add `database_backend`. It accepts `redb` or `sqlite` and reads from the CLI, `TELE_S3_DATABASE_BACKEND`, or TOML.
 - (**session**) store Telegram session state in the selected backend.
+- (**storage**) serialize SQLite writes with `BEGIN IMMEDIATE`, WAL journal mode, and a busy timeout. Concurrent writers wait for the write lock instead of failing.
 #### Changed
 - `database_path` names a metadata store file. The redb and SQLite files are separate stores. No data moves between them.
 - The default Cargo feature set includes `sqlite`. A `--no-default-features` build has only redb.
