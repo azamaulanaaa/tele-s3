@@ -63,7 +63,7 @@ jobs:
             install_args: "node npm:dclint"
             script: scripts/check-dclint.sh
           - name: zizmor
-            install_args: zizmor
+            install_args: github:zizmorcore/zizmor
             script: scripts/check-zizmor.sh
           - name: cargo
             install_args: rust
