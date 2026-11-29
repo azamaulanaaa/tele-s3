@@ -2167,11 +2167,37 @@ mod tests {
     }
 }
 
+/// Serializes log captures across threads.
+///
+/// `rebuild_interest_cache` changes global callsite state. A concurrent
+/// capture can cache a callsite as disabled. The lock excludes that race.
+#[cfg(test)]
+static LOG_CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Guards installation of the global interest keeper.
+#[cfg(test)]
+static INTEREST_KEEPER: std::sync::Once = std::sync::Once::new();
+
+/// Keeps every callsite enabled for the whole test process.
+///
+/// A test that emits an event without a subscriber can cache a callsite as
+/// disabled. The global subscriber keeps interest in every callsite. It
+/// discards every event.
+#[cfg(test)]
+fn keep_callsite_interest() {
+    INTEREST_KEEPER.call_once(|| {
+        let sink = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(sink);
+    });
+}
+
 /// Collect everything `f` writes through `tracing` into a string.
 ///
-/// A subscriber is installed for the closure only. So this needs no global
-/// state. It needs no dependency beyond the `tracing-subscriber` the binary
-/// already uses.
+/// The subscriber lives inside this call only. A process-wide mutex keeps
+/// concurrent captures from racing on callsite interest.
 ///
 /// `DEBUG` is enabled so `debug!` events are captured too. The default
 /// subscriber filter would drop them. A field assertion on one would pass
@@ -2181,6 +2207,14 @@ mod tests {
 pub(crate) fn capture_log(f: impl FnOnce()) -> String {
     use std::io;
     use std::sync::{Arc, Mutex};
+
+    keep_callsite_interest();
+
+    // Hold the lock from here to the returned string. No other capture can
+    // rebuild callsite interest while this subscriber is active.
+    let _guard = LOG_CAPTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     /// A `MakeWriter` that appends into the buffer it shares.
     #[derive(Clone)]
@@ -2230,6 +2264,44 @@ pub(crate) fn capture_log(f: impl FnOnce()) -> String {
         .clone();
 
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Checks that concurrent captures stay separate.
+#[cfg(test)]
+mod capture_contract {
+    use super::capture_log;
+
+    /// Each capture keeps the events it emits itself.
+    #[test]
+    fn concurrent_captures_keep_only_their_own_events() {
+        for round in 0..8u32 {
+            let mut handles = Vec::new();
+
+            for slot in 0..8u32 {
+                handles.push(std::thread::spawn(move || {
+                    let marker = format!("capture-{round}-{slot}");
+                    let log = capture_log(|| {
+                        tracing::debug!(capture_marker = %marker, "capture marker");
+                    });
+                    (marker, log)
+                }));
+            }
+
+            for handle in handles {
+                let (marker, log) = handle.join().expect("a capture thread finishes");
+                assert!(log.contains(&marker), "{log}");
+
+                for other_round in 0..8u32 {
+                    for other_slot in 0..8u32 {
+                        let other = format!("capture-{other_round}-{other_slot}");
+                        if other != marker {
+                            assert!(!log.contains(&other), "{log}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The field names the crate's events carry, asserted on captured output.
