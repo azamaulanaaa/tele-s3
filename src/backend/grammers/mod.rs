@@ -771,6 +771,39 @@ fn clear_flood_deadline(
     Ok(())
 }
 
+/// Write the deadline that a 420 answer asks for.
+///
+/// `now` is the moment the answer arrives. Production passes [`Instant::now`].
+/// A test passes a fixed instant. The test then knows the exact deadline.
+fn set_flood_deadline(
+    guard: &Mutex<Option<Instant>>,
+    now: Instant,
+    duration: Duration,
+) -> Result<(), BackendError> {
+    let mut guard = guard.lock().map_err(|_| poisoned_flood_guard())?;
+    *guard = Some(now + duration);
+
+    Ok(())
+}
+
+/// Read the wait that the guard still holds at `now`.
+///
+/// The result names the deadline to clear and the time left in the window.
+/// It is `None` when no deadline is in force. It is also `None` when the
+/// window has ended. Production passes [`Instant::now`]. A test passes a
+/// fixed instant.
+fn flood_wait_remaining(
+    guard: &Mutex<Option<Instant>>,
+    now: Instant,
+) -> Result<Option<(Instant, Duration)>, BackendError> {
+    let guard = guard.lock().map_err(|_| poisoned_flood_guard())?;
+
+    Ok(match *guard {
+        Some(until) if until > now => Some((until, until - now)),
+        _ => None,
+    })
+}
+
 /// Resolve a key to the message id to fetch.
 ///
 /// `Err` carries the [`ReadOutcome`] to report. A key this backend cannot
@@ -1015,24 +1048,7 @@ impl Grammers {
     /// `operation` is the operation about to go out. It is the one that has to
     /// sit through whatever window another request opened.
     async fn check_flood_wait(&self, operation: &str) -> Result<(), BackendError> {
-        let wait = {
-            let guard = self
-                .flood_guard
-                .lock()
-                .map_err(|_| poisoned_flood_guard())?;
-
-            match *guard {
-                Some(until) => {
-                    let now = Instant::now();
-                    if until > now {
-                        Some((until, until - now))
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            }
-        };
+        let wait = flood_wait_remaining(&self.flood_guard, Instant::now())?;
 
         if let Some((until, duration)) = wait {
             self.sleep_off_flood(operation, &self.peer_name(), duration)
@@ -1064,13 +1080,7 @@ impl Grammers {
 
         match classify_rpc_error(rpc_err.code, &rpc_err.name, rpc_err.value) {
             RpcFailure::FloodWait(duration) => {
-                {
-                    let mut guard = self
-                        .flood_guard
-                        .lock()
-                        .map_err(|_| poisoned_flood_guard())?;
-                    *guard = Some(Instant::now() + duration);
-                }
+                set_flood_deadline(&self.flood_guard, Instant::now(), duration)?;
 
                 self.metrics.record_flood(&rpc_err.name, operation);
                 log_flood_hit(operation, &peer, &rpc_err.name, rpc_err.code, duration);
@@ -1860,6 +1870,88 @@ mod tests {
             *guard.lock().expect("the guard is not poisoned"),
             None,
             "the deadline this task slept through must be cleared"
+        );
+    }
+
+    /// A 420 answer sets a flood deadline.
+    /// A task reads that deadline and waits.
+    /// A second 420 answer sets a later deadline while the task waits.
+    /// The first task must not clear the later deadline.
+    /// No request leaves before the later deadline ends.
+    /// The guard clears after that deadline.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_second_flood_answer_extends_the_deadline_and_blocks_early_requests() {
+        let guard = Mutex::new(None);
+        let start = Instant::now();
+        let first_wait = Duration::from_secs(5);
+        let second_wait = Duration::from_secs(10);
+        let second_answer = start + Duration::from_secs(2);
+
+        // The first 420 answer writes its deadline.
+        set_flood_deadline(&guard, start, first_wait).expect("the guard is not poisoned");
+        let first_deadline = start + first_wait;
+
+        // The waiting task reads the window it must sleep off.
+        let (until, duration) = flood_wait_remaining(&guard, start)
+            .expect("the guard is not poisoned")
+            .expect("a deadline is in force");
+
+        assert_eq!(
+            until, first_deadline,
+            "the task reads the deadline the 420 answer set"
+        );
+        assert_eq!(duration, first_wait, "the task waits the full window");
+
+        // Before the deadline the guard still holds a request back.
+        assert!(
+            flood_wait_remaining(&guard, start + Duration::from_secs(4))
+                .expect("the guard is not poisoned")
+                .is_some(),
+            "no request leaves inside the window"
+        );
+
+        // A second 420 answer extends the deadline while the task waits.
+        set_flood_deadline(&guard, second_answer, second_wait).expect("the guard is not poisoned");
+        let latest_deadline = second_answer + second_wait;
+
+        // The stale task wakes and clears only its own deadline.
+        clear_flood_deadline(&guard, first_deadline).expect("the guard is not poisoned");
+        assert_eq!(
+            *guard.lock().expect("the guard is not poisoned"),
+            Some(latest_deadline),
+            "the newer deadline must survive the stale task"
+        );
+
+        // At the first deadline a request still has to wait.
+        let (until, duration) = flood_wait_remaining(&guard, first_deadline)
+            .expect("the guard is not poisoned")
+            .expect("the extended window is still in force");
+
+        assert_eq!(
+            until, latest_deadline,
+            "the wait ends at the newer deadline"
+        );
+        assert_eq!(
+            duration,
+            latest_deadline - first_deadline,
+            "the remaining wait reaches the newer deadline"
+        );
+
+        // At the newer deadline no wait remains. The guard can release.
+        assert!(
+            flood_wait_remaining(&guard, latest_deadline)
+                .expect("the guard is not poisoned")
+                .is_none(),
+            "the guard opens at the newer deadline"
+        );
+
+        // The task that slept through the newer window clears it.
+        clear_flood_deadline(&guard, latest_deadline).expect("the guard is not poisoned");
+        assert_eq!(
+            *guard.lock().expect("the guard is not poisoned"),
+            None,
+            "the guard clears after the newer deadline"
         );
     }
 
