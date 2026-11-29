@@ -141,6 +141,34 @@ fn rollup_list_page<'a>(
     (contents, common_prefixes, next_marker)
 }
 
+/// Keeps a copy cleanup failure in the source chain.
+///
+/// The copy returns its first error. The cleanup error is context only. This
+/// value holds the cleanup error as its source. It keeps the first cause as
+/// text. `S3Error` lends its source by reference. The code cannot move that
+/// source into this value.
+#[derive(Debug)]
+struct CopyCleanupFailure {
+    cleanup: S3Error,
+    cause: Option<String>,
+}
+
+impl std::fmt::Display for CopyCleanupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.cleanup)?;
+        if let Some(cause) = self.cause.as_deref() {
+            write!(f, " after {cause}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CopyCleanupFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cleanup)
+    }
+}
+
 impl<B: Backend> TeleS3<B> {
     #[instrument(skip(self), err)]
     pub(crate) async fn put_object_inner(
@@ -597,9 +625,22 @@ impl<B: Backend> TeleS3<B> {
 
         match result {
             Ok(res) => Ok(res),
-            Err(err) => {
+            Err(mut err) => {
                 let ids: Vec<String> = acquire_items.iter().map(|(id, _)| id.clone()).collect();
-                self.release_blobs(ids).await?;
+                if let Err(cleanup_err) = self.release_blobs(ids).await {
+                    // The first error stays the returned error. The cleanup
+                    // error is context. A failed cleanup must not hide the
+                    // error that caused the compensation.
+                    tracing::warn!(
+                        error.message = %cleanup_err,
+                        "The copy cleanup could not release the acquired blob references"
+                    );
+                    let cause = err.source().map(ToString::to_string);
+                    err.set_source(Box::new(CopyCleanupFailure {
+                        cleanup: cleanup_err,
+                        cause,
+                    }));
+                }
                 Err(err)
             }
         }
@@ -3083,6 +3124,68 @@ mod tests {
         assert_eq!(
             after, before,
             "the failed copy must not keep a new reference"
+        );
+    }
+
+    /// A cleanup failure keeps the original copy error.
+    ///
+    /// The copy fails on an invalid tagging header. The cleanup release fails
+    /// too. The returned error keeps the tagging error code. The cleanup error
+    /// stays in the source chain.
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn a_cleanup_failure_keeps_the_original_copy_error() {
+        let svc = test_service().await;
+        let blob_id = "copy-cleanup-blob".to_string();
+        svc.repo
+            .create_bucket("b".to_string(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .acquire_blob_refs(&[(blob_id.clone(), 1)])
+            .await
+            .expect("acquire the source blob reference");
+        svc.repo
+            .cas_put_object(
+                "b".to_string(),
+                "src".to_string(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("src-etag".into()),
+                    content: serde_json::json!({
+                        "item": [{"id": blob_id, "offset": 0, "size": 1}]
+                    }),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::super::repo::PutCondition::None,
+            )
+            .await
+            .expect("seed the source object");
+
+        let mut req = copy_req("b", "dst", "src");
+        req.input.tagging_directive = Some("REPLACE".to_string().into());
+        req.input.tagging = Some("no-equals-sign".to_string());
+
+        // This fault fails the release in the compensation path.
+        svc.repo.redb_store().set_fault(Fault::BlobRelease, true);
+
+        let err = svc
+            .copy_object_inner(req)
+            .await
+            .expect_err("an invalid tagging header must fail the copy");
+        assert_eq!(
+            *err.code(),
+            S3ErrorCode::InvalidArgument,
+            "the cleanup error must not replace the tagging error"
+        );
+
+        let context = err.source().expect("the cleanup error is kept as context");
+        assert!(
+            context.to_string().contains("injected storage failure"),
+            "the cleanup error must stay in the source chain: {context}"
         );
     }
 
