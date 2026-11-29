@@ -6,6 +6,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - - -
+## v0.10.0 - 2026-11-29
+#### Features
+- (**config**) select the database backend - (59461a1) - Aza Maulana
+- (**repo**) add the SQLite metadata repository - (3df0c03) - Aza Maulana
+- (**session**) add the SQLite session store - (fae1495) - Aza Maulana
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**storage**) add a PostgreSQL metadata backend - (b876782) - Aza Maulana
+#### Bug Fixes
+- (**backend**) preserve newer flood guard deadline - (5955225) - Aza Maulana
+- (**backend**) reject over-long memory write bodies - (15f04e3) - Aza Maulana
+- (**ci**) install zizmor from its GitHub repository - (171115f) - Aza Maulana
+- (**mise**) install zizmor from the GitHub backend - (51288b4) - Aza Maulana
+- (**s3**) keep the original copy error after cleanup fails - (5de1863) - Aza Maulana
+- (**s3**) report corrupt metadata during bulk delete - (0578152) - Aza Maulana
+- (**s3**) release blob refs when copy fails - (d86dc70) - Aza Maulana
+- (**session**) accept an empty channel set - (aa8a387) - Aza Maulana
+- (**session**) use a multi-thread runtime for SQLite queries - (3239acf) - Aza Maulana
+- (**smolvm**) make init fail on broken tools and flush the disk - (997b181) - Aza Maulana
+- (**storage**) serialize SQLite writers - (f1a31ab) - Aza Maulana
+- (**telemetry**) always shut down exporters on flush - (3f5da16) - Aza Maulana
+#### Documentation
+- (**api**) document error conditions for public functions - (baf3676) - Aza Maulana
+- (**readme**) refresh the test counts - (4de89e7) - Aza Maulana
+- (**readme**) document the SQLite backend - (7f4c216) - Aza Maulana
+- (**smolvm**) describe the mise data directory and the init guards - (3b1249b) - Aza Maulana
+- (**storage**) document the SQLite connection settings - (fc8881a) - Aza Maulana
+- document the PostgreSQL backend and database_url - (f129da6) - Aza Maulana
+#### Tests
+- (**backend**) cover flood guard deadline extension - (be69822) - Aza Maulana
+- (**backend**) make log capture deterministic - (a949265) - Aza Maulana
+- (**repo**) cover concurrent writes on both backends - (77dbffe) - Aza Maulana
+- (**repo**) cover both metadata backends - (b4812b2) - Aza Maulana
+#### Build system
+- (**deps**) add optional sea-orm - (24936de) - Aza Maulana
+#### Refactoring
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**api**) return typed errors from constructors - (f6f7cb4) - Aza Maulana
+- (**lints**) clear low-risk pedantic warnings - (f876938) - Aza Maulana
+- (**repo**) drop the old repository paths - (01841cc) - Aza Maulana
+- (**s3**) use checked numeric conversions - (08a198a) - Aza Maulana
+- (**sql**) use map_or for prefix length - (5be26b8) - Aza Maulana
+- (**storage**) abstract the metadata store - (23b9e27) - Aza Maulana
+#### Miscellaneous Chores
+- (**deps**) remove unused ran dependency - (4ca1285) - Aza Maulana
+
+- - -
+
 ## Unreleased
 #### Features
 - (**storage**) add an optional SQLite metadata backend. redb remains the default.
