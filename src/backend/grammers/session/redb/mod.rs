@@ -14,7 +14,7 @@ use crate::storage::{
     PeerInfoRow, Store, UPDATE_STATE, UpdateStateRow, decode, encode,
 };
 
-/// Telegram MTProto session state over the shared redb store.
+/// Telegram `MTProto` session state over the shared redb store.
 pub(crate) struct RedbSession {
     store: Store,
 }
@@ -107,9 +107,7 @@ impl Session for RedbSession {
             let ipv4 = v.ipv4.parse();
             let ipv6 = v.ipv6.parse();
 
-            let (ipv4, ipv6) = if let (Ok(v4), Ok(v6)) = (ipv4, ipv6) {
-                (v4, v6)
-            } else {
+            let (Ok(ipv4), Ok(ipv6)) = (ipv4, ipv6) else {
                 error!(
                     dc_id,
                     error.type = "corrupt_dc_option",
@@ -192,23 +190,22 @@ impl Session for RedbSession {
                     move |db| -> Result<Option<PeerInfoRow>, SessionStorageError> {
                         let txn = db.begin_read()?;
                         let table = txn.open_table(PEER_INFO)?;
-                        let value = match dialog_id {
-                            Some(dialog_id) => table.get(dialog_id)?,
-                            None => {
-                                let mut found = None;
-                                for entry in table.iter()? {
-                                    let (_, value) = entry?;
-                                    let row: PeerInfoRow = decode(value.value())?;
-                                    if row
-                                        .subtype
-                                        .is_some_and(|v| v & PeerSubtype::UserSelf as u8 != 0)
-                                    {
-                                        found = Some(value);
-                                        break;
-                                    }
+                        let value = if let Some(dialog_id) = dialog_id {
+                            table.get(dialog_id)?
+                        } else {
+                            let mut found = None;
+                            for entry in table.iter()? {
+                                let (_, value) = entry?;
+                                let row: PeerInfoRow = decode(value.value())?;
+                                if row
+                                    .subtype
+                                    .is_some_and(|v| v & PeerSubtype::UserSelf as u8 != 0)
+                                {
+                                    found = Some(value);
+                                    break;
                                 }
-                                found
                             }
+                            found
                         };
 
                         let Some(value) = value else {
@@ -337,15 +334,13 @@ impl Session for RedbSession {
                 )
                 .await?;
 
-            let mut update_state = update_state
-                .map(|v| UpdatesState {
-                    pts: v.pts,
-                    qts: v.qts,
-                    date: v.date,
-                    seq: v.seq,
-                    channels: Vec::new(),
-                })
-                .unwrap_or_default();
+            let mut update_state = update_state.map_or_default(|v| UpdatesState {
+                pts: v.pts,
+                qts: v.qts,
+                date: v.date,
+                seq: v.seq,
+                channels: Vec::new(),
+            });
             update_state.channels = channels
                 .into_iter()
                 .map(|v| ChannelState {

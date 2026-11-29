@@ -128,7 +128,7 @@ const KNOWN_DC_OPTIONS: [grammers_session::types::DcOption; 5] = [
     },
 ];
 
-/// Telegram MTProto session state over the selected metadata store.
+/// Telegram `MTProto` session state over the selected metadata store.
 pub(super) enum SessionStorage {
     Redb(RedbSession),
     #[cfg(any(feature = "sqlite", feature = "postgres"))]

@@ -371,14 +371,11 @@ impl Repository {
                 let txn = db.begin_write().store()?;
                 {
                     let mut objects = txn.open_table(OBJECTS).store()?;
-                    let target = match &version_id {
-                        Some(version_id) => {
-                            object_row(&objects, &bucket, &key, version_id).store()?
-                        }
-                        None => {
-                            let latest = txn.open_table(LATEST).store()?;
-                            latest_model(&latest, &objects, &bucket, &key).store()?
-                        }
+                    let target = if let Some(version_id) = &version_id {
+                        object_row(&objects, &bucket, &key, version_id).store()?
+                    } else {
+                        let latest = txn.open_table(LATEST).store()?;
+                        latest_model(&latest, &objects, &bucket, &key).store()?
                     };
                     let Some(mut row) = target else {
                         return Err(S3Error::new(S3ErrorCode::NoSuchKey));
@@ -1073,7 +1070,7 @@ mod tests {
             .list_object_versions("b", None, None, None, None, Some(2))
             .await
             .expect("page 1");
-        assert!(markers.is_empty());
+        assert_eq!(markers, [] as [crate::s3::repo::ObjectVersionRow; 0]);
         assert_eq!(
             versions.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["a/1", "a/2"]
@@ -1089,7 +1086,7 @@ mod tests {
             .list_object_versions("b", None, None, None, None, Some(2))
             .await
             .expect("page 1");
-        assert!(page1_markers.is_empty());
+        assert_eq!(page1_markers, [] as [crate::s3::repo::ObjectVersionRow; 0]);
         let last = versions.last().expect("page 1 must be non-empty");
 
         let (versions, markers) = repo
@@ -1103,7 +1100,7 @@ mod tests {
             )
             .await
             .expect("page 2");
-        assert!(markers.is_empty());
+        assert_eq!(markers, [] as [crate::s3::repo::ObjectVersionRow; 0]);
         assert_eq!(
             versions.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["a/3", "b/1"],
@@ -1120,7 +1117,7 @@ mod tests {
             .list_object_versions("b", None, None, Some("a/1".into()), None, Some(10))
             .await
             .expect("list");
-        assert!(markers.is_empty());
+        assert_eq!(markers, [] as [crate::s3::repo::ObjectVersionRow; 0]);
         assert_eq!(
             versions.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["a/2", "b/1"]
@@ -1143,7 +1140,7 @@ mod tests {
             )
             .await
             .expect("list");
-        assert!(markers.is_empty());
+        assert_eq!(markers, [] as [crate::s3::repo::ObjectVersionRow; 0]);
         assert_eq!(
             versions.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["b/1"],
@@ -1160,8 +1157,8 @@ mod tests {
             .list_object_versions("b", None, None, None, None, Some(0))
             .await
             .expect("list");
-        assert!(versions.is_empty());
-        assert!(markers.is_empty());
+        assert_eq!(versions, [] as [crate::s3::repo::ObjectVersionRow; 0]);
+        assert_eq!(markers, [] as [crate::s3::repo::ObjectVersionRow; 0]);
     }
 
     #[tokio::test]
@@ -1205,7 +1202,7 @@ mod tests {
             .await
             .expect("list versions");
 
-        assert!(markers.is_empty());
+        assert_eq!(markers, [] as [crate::s3::repo::ObjectVersionRow; 0]);
         assert_eq!(
             versions
                 .iter()
@@ -1566,7 +1563,7 @@ mod tests {
             .list_object_versions("b", Some("a/".into()), None, None, None, Some(10))
             .await
             .expect("list versions");
-        assert!(markers.is_empty());
+        assert_eq!(markers, [] as [crate::s3::repo::ObjectVersionRow; 0]);
         assert_eq!(
             versions
                 .iter()

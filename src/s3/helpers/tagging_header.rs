@@ -48,7 +48,7 @@ fn percent_decode(input: &str) -> S3Result<String> {
 /// tag-set storage format (`[{"key":..,"value":..}]`). Return `[]` for
 /// `None` or an empty header. Enforce the S3 limit of 10 tags.
 pub(crate) fn tagging_header_to_json(tagging: Option<&str>) -> S3Result<serde_json::Value> {
-    let header = tagging.map(str::trim).unwrap_or_default();
+    let header = tagging.map_or_default(str::trim);
     if header.is_empty() {
         return Ok(serde_json::json!([]));
     }

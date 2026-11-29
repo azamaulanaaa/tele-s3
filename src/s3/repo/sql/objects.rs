@@ -568,9 +568,8 @@ impl Repository {
                 .await
                 .map_err(S3Error::internal_error)?;
 
-            let model = match model_opt {
-                Some(m) => m,
-                None => return Err(S3Error::new(S3ErrorCode::NoSuchKey)),
+            let Some(model) = model_opt else {
+                return Err(S3Error::new(S3ErrorCode::NoSuchKey));
             };
 
             let was_latest = model.is_latest;

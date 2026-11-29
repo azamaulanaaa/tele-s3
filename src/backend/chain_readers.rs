@@ -42,15 +42,13 @@ impl Stream for ChainReaders {
             .map_err(|_| std::io::Error::other("reader poisoned"))?;
 
         loop {
-            let reader = match readers.front_mut() {
-                Some(r) => r,
-                None => return Poll::Ready(None),
+            let Some(reader) = readers.front_mut() else {
+                return Poll::Ready(None);
             };
 
             match Pin::new(reader).poll_read(cx, buffer) {
                 Poll::Ready(Ok(0)) => {
                     readers.pop_front();
-                    continue;
                 }
                 Poll::Ready(Ok(n)) => {
                     let data = Bytes::copy_from_slice(&buffer[..n]);
@@ -82,15 +80,13 @@ impl AsyncRead for ChainReaders {
             .map_err(|_| std::io::Error::other("reader poisoned"))?;
 
         loop {
-            let reader = match readers.front_mut() {
-                Some(r) => r,
-                None => return Poll::Ready(Ok(0)),
+            let Some(reader) = readers.front_mut() else {
+                return Poll::Ready(Ok(0));
             };
 
             match Pin::new(reader).poll_read(cx, buf) {
                 Poll::Ready(Ok(0)) => {
                     readers.pop_front();
-                    continue;
                 }
                 res => return res,
             }

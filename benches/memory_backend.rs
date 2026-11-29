@@ -13,8 +13,8 @@ fn bench_memory_write(c: &mut Criterion) {
                 let id = new_publish_id();
                 let body = Box::pin(Cursor::new(vec![0u8; 64]));
                 let _ = backend.write(id, 64, body).await.expect("write succeeds");
-            })
-        })
+            });
+        });
     });
 }
 
@@ -32,20 +32,20 @@ fn bench_memory_read(c: &mut Criterion) {
             },
             |(backend, key)| {
                 block_on(async {
-                    let mut reader = match backend.read(key, 0, None).await.expect("read succeeds")
-                    {
-                        tele_s3::backend::ReadOutcome::Present(r) => r,
-                        _ => panic!("expected present"),
+                    let tele_s3::backend::ReadOutcome::Present(mut reader) =
+                        backend.read(key, 0, None).await.expect("read succeeds")
+                    else {
+                        panic!("expected present");
                     };
                     let mut out = Vec::new();
                     let _ = futures::AsyncReadExt::read_to_end(&mut *reader, &mut out)
                         .await
                         .expect("read completes");
                     std::hint::black_box(out);
-                })
+                });
             },
             criterion::BatchSize::SmallInput,
-        )
+        );
     });
 }
 

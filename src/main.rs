@@ -647,34 +647,31 @@ async fn main() -> anyhow::Result<()> {
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
-                        match connection_limiter.try_acquire() {
-                            Ok(permit) => {
-                                let io = TokioIo::new(stream);
-                                let svc = s3_service.clone();
+                        if let Ok(permit) = connection_limiter.try_acquire() {
+                            let io = TokioIo::new(stream);
+                            let svc = s3_service.clone();
 
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    let builder = Builder::new(TokioExecutor::new());
-                                    if let Err(err) = builder.serve_connection(io, svc).await {
-                                        tracing::error!(
-                                            error.type = "serve_connection",
-                                            error.message = %err,
-                                            "error serving connection"
-                                        );
-                                    }
-                                });
-                            }
-                            Err(_) => {
-                                // Bound reached: answer 503 and close. The
-                                // write runs in its own task, so a client that
-                                // does not read cannot stall the accept loop.
-                                let mut stream = stream;
-                                tokio::spawn(async move {
-                                    use tokio::io::AsyncWriteExt;
-                                    let _ = stream.write_all(SERVICE_UNAVAILABLE_RESPONSE).await;
-                                    let _ = stream.shutdown().await;
-                                });
-                            }
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let builder = Builder::new(TokioExecutor::new());
+                                if let Err(err) = builder.serve_connection(io, svc).await {
+                                    tracing::error!(
+                                        error.type = "serve_connection",
+                                        error.message = %err,
+                                        "error serving connection"
+                                    );
+                                }
+                            });
+                        } else {
+                            // Bound reached: answer 503 and close. The
+                            // write runs in its own task, so a client that
+                            // does not read cannot stall the accept loop.
+                            let mut stream = stream;
+                            tokio::spawn(async move {
+                                use tokio::io::AsyncWriteExt;
+                                let _ = stream.write_all(SERVICE_UNAVAILABLE_RESPONSE).await;
+                                let _ = stream.shutdown().await;
+                            });
                         }
                     }
                     Err(err) => {

@@ -1,6 +1,6 @@
 //! S3 metadata repository over one SQL database (SQLite or PostgreSQL).
 //!
-//! The schema comes from the SeaORM entities in [`entity`]. The code syncs it
+//! The schema comes from the `SeaORM` entities in [`entity`]. The code syncs it
 //! at start-up. The repository uses the same row types as the redb backend, so
 //! callers do not see which backend is active.
 //!

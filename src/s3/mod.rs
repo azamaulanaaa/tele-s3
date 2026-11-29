@@ -111,6 +111,8 @@ impl<B: Backend> TeleS3<B> {
     ///
     /// Backend deletion failures never fail the user request. Cleanup stays best-effort. The code logs failures. Refcount bookkeeping failures propagate.
     async fn release_blobs(&self, ids: Vec<String>) -> S3Result<()> {
+        const BACKEND_DELETE_BATCH: usize = 8;
+
         let released = self.repo.release_blob_refs(&ids).await?;
 
         // Candidates are the ids this call released, plus any ids that were
@@ -138,8 +140,6 @@ impl<B: Backend> TeleS3<B> {
         if claimed.is_empty() {
             return Ok(());
         }
-
-        const BACKEND_DELETE_BATCH: usize = 8;
 
         let mut deleted: Vec<String> = Vec::with_capacity(claimed.len());
         let mut failed: Vec<String> = Vec::with_capacity(claimed.len());
@@ -249,6 +249,8 @@ impl<B: Backend> TeleS3<B> {
     /// The code logs the failure. The intent stays pending for the next pass.
     /// An unconfirmed publish also leaves its intent pending.
     pub async fn reconcile_publish_intents(&self) -> S3Result<usize> {
+        const RECONCILE_BATCH: usize = 4;
+
         let now = chrono::Local::now().to_utc();
         // Anything younger than this may belong to a write that has not
         // finished publishing.
@@ -261,7 +263,6 @@ impl<B: Backend> TeleS3<B> {
 
         let mut cleared: Vec<String> = Vec::new();
 
-        const RECONCILE_BATCH: usize = 4;
         for chunk in candidates.chunks(RECONCILE_BATCH) {
             let futs: Vec<_> = chunk
                 .iter()
@@ -911,7 +912,7 @@ mod tests {
         record_intent_aged(&svc, "gone", chrono::Duration::hours(2)).await;
 
         assert_eq!(svc.reconcile_publish_intents().await.expect("sweep"), 1);
-        assert!(pending_intents(&svc).await.is_empty());
+        assert_eq!(pending_intents(&svc).await, [] as [std::string::String; 0]);
         assert_eq!(svc.backend.asked_about(), ["gone"]);
     }
 
@@ -922,7 +923,7 @@ mod tests {
         record_intent_aged(&svc, "deleted", chrono::Duration::hours(2)).await;
 
         assert_eq!(svc.reconcile_publish_intents().await.expect("sweep"), 1);
-        assert!(pending_intents(&svc).await.is_empty());
+        assert_eq!(pending_intents(&svc).await, [] as [std::string::String; 0]);
     }
 
     #[tokio::test]
@@ -997,7 +998,7 @@ mod tests {
             ["confirmed"],
             "a confirmed publish's row is the only record of the key it produced"
         );
-        assert!(svc.backend.asked_about().is_empty());
+        assert_eq!(svc.backend.asked_about(), [] as [std::string::String; 0]);
     }
 
     #[tokio::test]

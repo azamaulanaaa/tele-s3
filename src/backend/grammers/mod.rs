@@ -1609,9 +1609,8 @@ impl Backend for Grammers {
             let mut messages = media;
             // The peer has no message with this id. The object this key named
             // is genuinely gone. The only case `read` answers `Missing`.
-            let message = match messages.pop().flatten() {
-                Some(v) => v,
-                None => return Ok(ReadOutcome::Missing),
+            let Some(message) = messages.pop().flatten() else {
+                return Ok(ReadOutcome::Missing);
             };
 
             // The message is there but holds nothing to stream. The object is
@@ -1686,12 +1685,11 @@ impl Backend for Grammers {
 
     #[instrument(skip(self), level = "debug", err)]
     async fn delete(&self, key: String) -> Result<(), BackendError> {
-        let message_id = match delete_target(&key) {
-            Some(message_id) => message_id,
-            // Nothing this backend wrote can be named by a key it cannot
-            // parse. So there is nothing to delete. The idempotency contract
-            // makes that a success.
-            None => return Ok(()),
+        // Nothing this backend wrote can be named by a key it cannot
+        // parse. So there is nothing to delete. The idempotency contract
+        // makes that a success.
+        let Some(message_id) = delete_target(&key) else {
+            return Ok(());
         };
 
         // Deleting a message that is already gone succeeds server-side. So
@@ -2558,7 +2556,7 @@ mod body_contract {
         let plan = BodyPlan::for_size(0);
 
         assert_eq!(plan.total_parts, 0);
-        assert!(plan.lengths.is_empty());
+        assert_eq!(plan.lengths, [] as [usize; 0]);
     }
 
     #[tokio::test]
@@ -2617,7 +2615,7 @@ mod body_contract {
     #[tokio::test]
     #[allow(clippy::expect_used)]
     async fn a_body_one_byte_over_a_full_part_uploads_exactly_the_declared_bytes() {
-        let body: Vec<u8> = (0..(PART_SIZE + 1)).map(|i| i as u8).collect();
+        let body: Vec<u8> = (0..=PART_SIZE).map(|i| i as u8).collect();
         let fake = upload_body(&body, PART_SIZE as u64 + 1)
             .await
             .expect("a body of the declared size");
@@ -2681,7 +2679,7 @@ mod flood_telemetry {
     /// The Telegram error name gets its own field.
     ///
     /// A query has to tell "we were blocked while writing" from "Telegram
-    /// replied FLOOD_PREMIUM_WAIT". It cannot if both land in `operation`.
+    /// replied `FLOOD_PREMIUM_WAIT`". It cannot if both land in `operation`.
     #[test]
     #[allow(clippy::expect_used)]
     fn the_telegram_error_name_is_never_the_operation_field() {

@@ -852,7 +852,7 @@ mod tests {
         });
         let results = join_all(futs).await;
         assert!(
-            results.iter().all(|r| r.is_ok()),
+            results.iter().all(std::result::Result::is_ok),
             "all concurrent puts should succeed: {results:?}"
         );
 
@@ -860,7 +860,7 @@ mod tests {
             .list_object_versions("b", None, None, None, None, None)
             .await
             .expect("list versions");
-        assert!(markers.is_empty());
+        assert_eq!(markers, [] as [crate::s3::repo::ObjectVersionRow; 0]);
         assert_eq!(versions.len(), 10, "each put creates one version");
         assert_eq!(
             versions.iter().filter(|m| m.is_latest).count(),

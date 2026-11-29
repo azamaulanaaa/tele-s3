@@ -2572,6 +2572,10 @@ async fn test_object_tagging() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_checksum_echo() -> anyhow::Result<()> {
+    // sha256("data") and sha1("data"), standard base64.
+    const SHA256_DATA: &str = "Om6weQ85rIfJTzhWst0sXREOaBFgImGpqSPTuyOtyLc=";
+    const SHA1_DATA: &str = "oXyaqmHoChv3HQ2FCvTluqmAC70=";
+
     // Two slots: the good object plus one spare for the rejected BadDigest
     // write (its backend blob is allocated before verification fails).
     let config = config::<2, 1024>().await?;
@@ -2593,10 +2597,6 @@ async fn test_checksum_echo() -> anyhow::Result<()> {
             .await
             .context("create bucket")?;
     }
-
-    // sha256("data") and sha1("data"), standard base64.
-    const SHA256_DATA: &str = "Om6weQ85rIfJTzhWst0sXREOaBFgImGpqSPTuyOtyLc=";
-    const SHA1_DATA: &str = "oXyaqmHoChv3HQ2FCvTluqmAC70=";
 
     let put_out = client
         .put_object()
@@ -2738,6 +2738,9 @@ async fn test_checksum_echo() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_upload_part_checksum_verification() -> anyhow::Result<()> {
+    // sha256("part1"), standard base64.
+    const SHA256_PART1: &str = "WeCjzHoMRflnNb8fBjJduQtLt0LyV98StrGN89ISZJk=";
+
     // Three slots: the good part plus one spare for the rejected BadDigest
     // part (its backend blob is allocated before verification fails).
     let config = config::<3, 1024>().await?;
@@ -2773,9 +2776,6 @@ async fn test_upload_part_checksum_verification() -> anyhow::Result<()> {
 
         res.upload_id.context("missing upload id")?
     };
-
-    // sha256("part1"), standard base64.
-    const SHA256_PART1: &str = "WeCjzHoMRflnNb8fBjJduQtLt0LyV98StrGN89ISZJk=";
 
     // Correct checksum is echoed back.
     let part_out = client

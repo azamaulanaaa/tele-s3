@@ -22,14 +22,14 @@ pub(crate) fn build_put_condition(
     if_match: Option<&ETagCondition>,
     if_none_match: Option<&ETagCondition>,
 ) -> S3Result<PutCondition> {
-    if if_match.is_some() && if_none_match.is_some() {
-        return Err(S3Error::new(S3ErrorCode::InvalidArgument));
-    }
-
     fn etag_value(e: &ETag) -> String {
         match e {
             ETag::Strong(v) | ETag::Weak(v) => v.clone(),
         }
+    }
+
+    if if_match.is_some() && if_none_match.is_some() {
+        return Err(S3Error::new(S3ErrorCode::InvalidArgument));
     }
 
     Ok(match (if_match, if_none_match) {

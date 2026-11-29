@@ -280,7 +280,7 @@ pub enum StoreError {
     OpenSqlite {
         /// Path that SQLite cannot open.
         path: String,
-        /// Cause reported by SeaORM.
+        /// Cause reported by `SeaORM`.
         #[source]
         source: DbErr,
     },
@@ -290,7 +290,7 @@ pub enum StoreError {
     #[cfg(feature = "postgres")]
     #[error("cannot open PostgreSQL database: {source}")]
     OpenPostgres {
-        /// Cause reported by SeaORM.
+        /// Cause reported by `SeaORM`.
         #[source]
         source: DbErr,
     },
@@ -466,7 +466,7 @@ pub(crate) async fn lock_object_key(
 pub enum MetadataStore {
     /// A redb database file.
     Redb(Store),
-    /// A SeaORM connection to a SQLite or PostgreSQL database.
+    /// A `SeaORM` connection to a SQLite or PostgreSQL database.
     #[cfg(any(feature = "sqlite", feature = "postgres"))]
     Sql(Arc<DatabaseConnection>),
 }
@@ -686,8 +686,7 @@ impl Store {
             self.faults
                 .fail_blob_insert
                 .lock()
-                .ok()
-                .is_some_and(|value| value.as_deref() == Some(id))
+                .is_ok_and(|value| value.as_deref() == Some(id))
         }
         #[cfg(not(test))]
         {

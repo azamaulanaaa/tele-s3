@@ -323,20 +323,21 @@ pub(crate) struct ResolutionWarning {
 impl ResolutionWarning {
     /// Write the warning to the process log.
     pub(crate) fn emit(&self) {
-        match &self.value {
-            Some(value) => tracing::warn!(
+        if let Some(value) = &self.value {
+            tracing::warn!(
                 env_var = self.env_var,
                 value = %value,
                 error.type = UNPARSABLE_ENV_ERROR_TYPE,
                 "{}",
                 self.message
-            ),
-            None => tracing::warn!(
+            );
+        } else {
+            tracing::warn!(
                 env_var = self.env_var,
                 error.type = UNPARSABLE_ENV_ERROR_TYPE,
                 "{}",
                 self.message
-            ),
+            );
         }
     }
 }
@@ -1031,9 +1032,8 @@ mod tests {
             "auth_access_key" => "\"access-key\"",
             "auth_secret_key" => "\"secret-key\"",
             "max_concurrent_connections" => "128",
-            "telegram_max_concurrent_requests" => "8",
+            "telegram_max_concurrent_requests" | "telegram_max_attempts" => "8",
             "telegram_io_timeout_secs" => "120",
-            "telegram_max_attempts" => "8",
             "log_format" => "\"text\"",
             "log_filter" => "\"tele_s3=info\"",
             "otlp_endpoint" => "\"\"",
@@ -1043,10 +1043,11 @@ mod tests {
     }
 
     fn complete_toml() -> String {
-        SETTINGS
-            .iter()
-            .map(|spec| format!("{} = {}\n", spec.name, sample_toml(spec.name)))
-            .collect()
+        use std::fmt::Write;
+        SETTINGS.iter().fold(String::new(), |mut out, spec| {
+            let _ = writeln!(out, "{} = {}", spec.name, sample_toml(spec.name));
+            out
+        })
     }
 
     fn clear_required(file: &mut FileConfig, name: &str) {
@@ -1598,7 +1599,10 @@ mod tests {
 
         let resolved = resolve_with(empty_args(), &env, file).expect("the config resolves");
         assert_eq!(resolved.config.listen_port, 7000);
-        assert!(resolved.warnings.is_empty());
+        assert_eq!(
+            resolved.warnings,
+            [] as [crate::config::ResolutionWarning; 0]
+        );
     }
 
     #[test]

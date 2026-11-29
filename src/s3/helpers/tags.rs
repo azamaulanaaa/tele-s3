@@ -21,21 +21,18 @@ pub(crate) fn tags_to_json(tagging: s3s::dto::Tagging) -> serde_json::Value {
 }
 
 pub(crate) fn json_to_tag_set(value: &serde_json::Value) -> Vec<s3s::dto::Tag> {
-    value
-        .as_array()
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    let key = entry.get("key")?.as_str()?.to_string();
-                    let tag_value = entry.get("value")?.as_str()?.to_string();
+    value.as_array().map_or_default(|entries| {
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let key = entry.get("key")?.as_str()?.to_string();
+                let tag_value = entry.get("value")?.as_str()?.to_string();
 
-                    Some(s3s::dto::Tag {
-                        key: Some(key),
-                        value: Some(tag_value),
-                    })
+                Some(s3s::dto::Tag {
+                    key: Some(key),
+                    value: Some(tag_value),
                 })
-                .collect()
-        })
-        .unwrap_or_default()
+            })
+            .collect()
+    })
 }

@@ -402,14 +402,14 @@ async fn concurrent_writes_match_across_backends() {
             async move { repo.create_bucket("race".into(), None).await }
         });
         let results = join_all(creates).await;
-        let created = results.iter().filter(|result| result.is_ok()).count();
+        let created_count = results.iter().filter(|result| result.is_ok()).count();
         let existing = results
             .iter()
             .filter(|result| {
                 matches!(result, Err(err) if *err.code() == S3ErrorCode::BucketAlreadyExists)
             })
             .count();
-        assert_eq!(created, 1, "{name}: exactly one create wins");
+        assert_eq!(created_count, 1, "{name}: exactly one create wins");
         assert_eq!(
             existing, 9,
             "{name}: every other create reports the conflict"

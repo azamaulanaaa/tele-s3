@@ -305,22 +305,20 @@ impl<B: Backend> TeleS3<B> {
         if let Some(expected) = req.input.content_md5 {
             // Decode instead of comparing strings so padding/whitespace
             // variations in the client header don't cause false mismatches.
-            let expected_digest =
-                if let Ok(v) = base64::prelude::BASE64_STANDARD.decode(expected.trim()) {
-                    v
-                } else {
-                    let discarded = match id {
-                        Some(id) => self.discard_backend_blobs(vec![id]).await,
-                        None => true,
-                    };
-                    if discarded && let Some(pid) = &publish_id {
-                        let _ = self
-                            .repo
-                            .clear_publish_intents(std::slice::from_ref(pid))
-                            .await;
-                    }
-                    return Err(S3Error::new(S3ErrorCode::InvalidDigest));
+            let Ok(expected_digest) = base64::prelude::BASE64_STANDARD.decode(expected.trim())
+            else {
+                let discarded = match id {
+                    Some(id) => self.discard_backend_blobs(vec![id]).await,
+                    None => true,
                 };
+                if discarded && let Some(pid) = &publish_id {
+                    let _ = self
+                        .repo
+                        .clear_publish_intents(std::slice::from_ref(pid))
+                        .await;
+                }
+                return Err(S3Error::new(S3ErrorCode::InvalidDigest));
+            };
 
             if expected_digest[..] != hash_md5[..] {
                 let discarded = match id {
@@ -1568,9 +1566,8 @@ mod tests {
         // The metadata row promised these bytes before the backend was
         // called, so a genuine absence here is lost data, not a missing
         // object. This is the behaviour the old `Option` had and must keep.
-        let err = match read_outcome_to_reader(ReadOutcome::Missing) {
-            Ok(_) => panic!("a missing blob must not yield a reader"),
-            Err(err) => err,
+        let Err(err) = read_outcome_to_reader(ReadOutcome::Missing) else {
+            panic!("a missing blob must not yield a reader");
         };
 
         assert_eq!(*err.code(), S3ErrorCode::InternalError);
@@ -1579,13 +1576,13 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used)]
     fn a_fault_read_outcome_is_an_internal_error_that_hides_the_fault() {
-        let err =
-            match read_outcome_to_reader(ReadOutcome::Fault(BackendError::InvariantViolation {
+        let Err(err) =
+            read_outcome_to_reader(ReadOutcome::Fault(BackendError::InvariantViolation {
                 detail: "key is not a message id this backend minted",
-            })) {
-                Ok(_) => panic!("a faulted blob must not yield a reader"),
-                Err(err) => err,
-            };
+            }))
+        else {
+            panic!("a faulted blob must not yield a reader");
+        };
 
         assert_eq!(*err.code(), S3ErrorCode::InternalError);
         // The detail is what tells an operator reading the *log* whether the
@@ -2310,7 +2307,10 @@ mod tests {
             Some(corrupt_version.as_str())
         );
         assert_eq!(errors[0].code.as_deref(), Some("InternalError"));
-        assert!(res.output.deleted.unwrap_or_default().is_empty());
+        assert_eq!(
+            res.output.deleted.unwrap_or_default(),
+            [] as [s3s::dto::DeletedObject; 0]
+        );
         assert_eq!(
             svc.repo.blob_ref_count(&blob_id).await.expect("ref count"),
             1,
@@ -2433,7 +2433,7 @@ mod tests {
         // The unbounded baseline: every key fits in one page.
         let whole = versions_page(&svc, 1000, Some("/"), None, None).await;
         assert_eq!(whole.prefixes, ["a/", "b/"]);
-        assert!(whole.keys.is_empty());
+        assert_eq!(whole.keys, [] as [std::string::String; 0]);
         assert_eq!(whole.is_truncated, Some(false));
 
         // Paged below the result set: same rollup, split across pages by the
@@ -2921,7 +2921,7 @@ mod tests {
 
         assert_eq!(listed_keys(&contents), vec!["a/1", "b"]);
         assert_eq!(contents[0].size, Some(3));
-        assert!(prefixes.is_empty());
+        assert_eq!(prefixes, [] as [s3s::dto::CommonPrefix; 0]);
         assert_eq!(next, None);
     }
 
@@ -2935,7 +2935,7 @@ mod tests {
             false,
         );
 
-        assert!(contents.is_empty());
+        assert_eq!(contents, [] as [s3s::dto::Object; 0]);
         // Known quirk, preserved as-is: the rollup is per row, so a prefix
         // shared by several rows is emitted once per row.
         assert_eq!(
@@ -3204,8 +3204,8 @@ mod tests {
     fn rollup_of_an_empty_page_is_empty_and_uncursored() {
         let (contents, prefixes, next) = rollup_list_page(Vec::new(), "", Some("/"), false);
 
-        assert!(contents.is_empty());
-        assert!(prefixes.is_empty());
+        assert_eq!(contents, [] as [s3s::dto::Object; 0]);
+        assert_eq!(prefixes, [] as [s3s::dto::CommonPrefix; 0]);
         assert_eq!(next, None);
     }
 
@@ -3215,7 +3215,7 @@ mod tests {
         let (contents, prefixes, next) = rollup_list_page(rows(&["a", "b"]), "", None, true);
 
         assert_eq!(listed_keys(&contents), vec!["a", "b"]);
-        assert!(prefixes.is_empty());
+        assert_eq!(prefixes, [] as [s3s::dto::CommonPrefix; 0]);
         assert_eq!(next.as_deref(), Some("b"));
 
         let (_, _, next) = rollup_list_page(rows(&["a", "b"]), "", None, false);

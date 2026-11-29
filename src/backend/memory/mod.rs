@@ -200,39 +200,35 @@ impl<const N: usize, const M: usize> Backend for Memory<N, M> {
                 .map_err(|_| BackendError::PoisonedLock {
                     lock: "memory storage slot",
                 })?;
-            match guard.take() {
-                Some(chunk) => {
-                    chunks_idx.push(idx);
-                    chunks_data.push(chunk);
-                    taken.push(idx);
+            if let Some(chunk) = guard.take() {
+                chunks_idx.push(idx);
+                chunks_data.push(chunk);
+                taken.push(idx);
+            } else {
+                // Inconsistent bookkeeping: restore what we took and the
+                // reserved indices, then report the fault.
+                drop(guard);
+                for &t in &taken {
+                    let mut g = self.storage[t]
+                        .lock()
+                        .map_err(|_| BackendError::PoisonedLock {
+                            lock: "memory storage slot",
+                        })?;
+                    // best-effort: leave as-is; the slot was already taken
+                    let _ = &mut g;
                 }
-                None => {
-                    // Inconsistent bookkeeping: restore what we took and the
-                    // reserved indices, then report the fault.
-                    drop(guard);
-                    for &t in &taken {
-                        let mut g =
-                            self.storage[t]
-                                .lock()
-                                .map_err(|_| BackendError::PoisonedLock {
-                                    lock: "memory storage slot",
-                                })?;
-                        // best-effort: leave as-is; the slot was already taken
-                        let _ = &mut g;
-                    }
-                    let mut free =
-                        self.free_slots
-                            .lock()
-                            .map_err(|_| BackendError::PoisonedLock {
-                                lock: "memory free slots",
-                            })?;
-                    for &idx in &drained {
-                        free.push_back(idx);
-                    }
-                    return Err(BackendError::InvariantViolation {
-                        detail: "a free chunk slot was no longer free",
-                    });
+                let mut free = self
+                    .free_slots
+                    .lock()
+                    .map_err(|_| BackendError::PoisonedLock {
+                        lock: "memory free slots",
+                    })?;
+                for &idx in &drained {
+                    free.push_back(idx);
                 }
+                return Err(BackendError::InvariantViolation {
+                    detail: "a free chunk slot was no longer free",
+                });
             }
         }
 
@@ -345,9 +341,8 @@ impl<const N: usize, const M: usize> Backend for Memory<N, M> {
             table.remove(&key)
         };
 
-        let object = match object {
-            Some(v) => v,
-            None => return Ok(()),
+        let Some(object) = object else {
+            return Ok(());
         };
 
         // Reclaim capacity back to original slots. Readers keep their own
@@ -399,7 +394,7 @@ mod tests {
                     .write(publish_id(), 3, body)
                     .await
                     .expect("a 3-byte body fits");
-            })
+            });
         });
 
         assert!(log.contains("publish_id="), "{log}");
@@ -421,7 +416,7 @@ mod tests {
                     .read(key, 1, None)
                     .await
                     .expect("the key is readable");
-            })
+            });
         });
 
         assert!(log.contains("key="), "{log}");
@@ -437,7 +432,7 @@ mod tests {
             futures::executor::block_on(async {
                 let backend = Memory::<1, 1>::default();
                 let _ = backend.read("not-a-key".to_owned(), 0, None).await;
-            })
+            });
         });
 
         assert!(log.contains("key=not-a-key"), "{log}");
@@ -636,7 +631,7 @@ mod tests {
         let mut reader = present(backend.read(key, 0, None).await?)?;
         let mut out = Vec::new();
         let _ = reader.read_to_end(&mut out).await?;
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         Ok(())
     }
 
@@ -666,7 +661,7 @@ mod tests {
         let published = backend
             .write(publish_id(), 3, Box::pin(Cursor::new([1, 2, 3])))
             .await?;
-        assert!(!published.is_empty());
+        assert_ne!(published, "");
         for id in [publish_id(), published] {
             let outcome = backend.reclaim_publish(id.clone()).await?;
             assert_eq!(outcome, ReclaimOutcome::NothingPublished);

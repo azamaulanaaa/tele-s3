@@ -17,7 +17,7 @@ use super::{DEFAULT_DC, KNOWN_DC_OPTIONS, PeerSubtype, SessionStorageError};
 
 mod entity;
 
-/// Telegram MTProto session state over one SQL database.
+/// Telegram `MTProto` session state over one SQL database.
 pub(crate) struct SqlSession {
     inner: DatabaseConnection,
 }
@@ -129,9 +129,7 @@ impl Session for SqlSession {
             let ipv4 = v.ipv4.parse();
             let ipv6 = v.ipv6.parse();
 
-            let (ipv4, ipv6) = if let (Ok(v4), Ok(v6)) = (ipv4, ipv6) {
-                (v4, v6)
-            } else {
+            let (Ok(ipv4), Ok(ipv6)) = (ipv4, ipv6) else {
                 error!(
                     dc_id,
                     error.type = "corrupt_dc_option",
@@ -322,15 +320,13 @@ impl Session for SqlSession {
 
             txn.commit().await?;
 
-            let mut update_state = update_state
-                .map(|v| UpdatesState {
-                    pts: v.pts,
-                    qts: v.qts,
-                    date: v.date,
-                    seq: v.seq,
-                    channels: Vec::new(),
-                })
-                .unwrap_or_default();
+            let mut update_state = update_state.map_or_default(|v| UpdatesState {
+                pts: v.pts,
+                qts: v.qts,
+                date: v.date,
+                seq: v.seq,
+                channels: Vec::new(),
+            });
             update_state.channels = channels
                 .into_iter()
                 .map(|v| ChannelState {

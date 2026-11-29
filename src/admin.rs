@@ -631,11 +631,10 @@ mod tests {
     fn introspection_contains_no_free_form_text() {
         fn assert_literal_or_number(value: &Value) {
             match value {
-                Value::Number(_) => {}
                 // The one boolean in the document: whether spans are leaving
                 // this process. It cannot have come from anywhere but this
                 // file.
-                Value::Bool(_) => {}
+                Value::Number(_) | Value::Bool(_) => {}
                 Value::String(text) => assert!(
                     matches!(
                         text.as_str(),
