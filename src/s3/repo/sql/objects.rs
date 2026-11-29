@@ -703,8 +703,7 @@ impl Repository {
             .order_by_asc(entity::object::Column::Id);
 
         if let Some(delimiter) = delimiter {
-            let prefix_len =
-                super::query_prefix_len(prefix.map(|p| p.chars().count()).unwrap_or_default());
+            let prefix_len = super::query_prefix_len(prefix.map_or(0, |p| p.chars().count()));
 
             query =
                 query.filter(
