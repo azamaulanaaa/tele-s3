@@ -67,6 +67,29 @@ fn prefix_matches(column: entity::object::Column, prefix: &str) -> sea_orm::sea_
     )
 }
 
+/// Build the delete marker active model for `bucket`, `key`, and `version_id`.
+fn delete_marker_active_model(
+    bucket: &str,
+    key: &str,
+    version_id: &str,
+) -> entity::object::ActiveModel {
+    entity::object::ActiveModel {
+        bucket_id: Set(bucket.to_string()),
+        id: Set(key.to_string()),
+        version_id: Set(version_id.to_string()),
+        is_latest: Set(true),
+        is_delete_marker: Set(true),
+        size: Set(0),
+        last_modified: Set(chrono::Local::now().to_utc()),
+        content_type: Set(None),
+        etag: Set(None),
+        user_metadata: Set(serde_json::json!({})),
+        tags: Set(serde_json::json!([])),
+        checksums: Set(serde_json::json!({})),
+        content: Set(serde_json::json!({"item": []})),
+    }
+}
+
 impl Repository {
     async fn get_latest_model(
         &self,
@@ -518,9 +541,11 @@ impl Repository {
 
     /// Versioned delete.
     ///
-    /// If `version_id` is Some, permanently delete that version. If None,
-    /// create a delete marker when bucket versioning is enabled. Otherwise
-    /// permanently delete the null version.
+    /// If `version_id` is Some, the code permanently deletes that version.
+    /// If None, the code creates a delete marker for Enabled or Suspended
+    /// versioning. For Suspended versioning, the marker has version id `null`
+    /// and the code removes the old null version. For an unversioned bucket,
+    /// the code deletes the null version.
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn delete_object_versioned(
         &self,
@@ -628,9 +653,14 @@ impl Repository {
                     // No such key. S3 delete is idempotent.
                     Ok((None, false))
                 }
-            } else {
-                let version_id = uuid::Uuid::new_v4().to_string();
-                let now = chrono::Local::now().to_utc();
+            } else if status.as_deref() == Some("Suspended") {
+                let removed = entity::object::Entity::find()
+                    .filter(entity::object::Column::BucketId.eq(bucket))
+                    .filter(entity::object::Column::Id.eq(key))
+                    .filter(entity::object::Column::VersionId.eq("null"))
+                    .one(txn)
+                    .await
+                    .map_err(S3Error::internal_error)?;
 
                 entity::object::Entity::update_many()
                     .col_expr(entity::object::Column::IsLatest, Expr::value(false))
@@ -641,25 +671,56 @@ impl Repository {
                     .await
                     .map_err(S3Error::internal_error)?;
 
-                let active = entity::object::ActiveModel {
-                    bucket_id: Set(bucket.to_string()),
-                    id: Set(key.to_string()),
-                    version_id: Set(version_id.clone()),
-                    is_latest: Set(true),
-                    is_delete_marker: Set(true),
-                    size: Set(0),
-                    last_modified: Set(now),
-                    content_type: Set(None),
-                    etag: Set(None),
-                    user_metadata: Set(serde_json::json!({})),
-                    tags: Set(serde_json::json!([])),
-                    checksums: Set(serde_json::json!({})),
-                    content: Set(serde_json::json!({"item": []})),
-                };
-                entity::object::Entity::insert(active)
+                entity::object::Entity::delete_many()
+                    .filter(entity::object::Column::BucketId.eq(bucket))
+                    .filter(entity::object::Column::Id.eq(key))
+                    .filter(entity::object::Column::VersionId.eq("null"))
                     .exec(txn)
                     .await
                     .map_err(S3Error::internal_error)?;
+
+                entity::object::Entity::insert(delete_marker_active_model(bucket, key, "null"))
+                    .exec(txn)
+                    .await
+                    .map_err(S3Error::internal_error)?;
+
+                let row = match removed {
+                    Some(model) => model,
+                    None => entity::object::Entity::find()
+                        .filter(entity::object::Column::BucketId.eq(bucket))
+                        .filter(entity::object::Column::Id.eq(key))
+                        .filter(entity::object::Column::VersionId.eq("null"))
+                        .one(txn)
+                        .await
+                        .map_err(S3Error::internal_error)?
+                        .ok_or_else(|| {
+                            S3Error::internal_error(std::io::Error::other(
+                                "delete marker vanished immediately after insert",
+                            ))
+                        })?,
+                };
+
+                Ok((Some(row.try_into()?), true))
+            } else {
+                let version_id = uuid::Uuid::new_v4().to_string();
+
+                entity::object::Entity::update_many()
+                    .col_expr(entity::object::Column::IsLatest, Expr::value(false))
+                    .filter(entity::object::Column::BucketId.eq(bucket))
+                    .filter(entity::object::Column::Id.eq(key))
+                    .filter(entity::object::Column::IsLatest.eq(true))
+                    .exec(txn)
+                    .await
+                    .map_err(S3Error::internal_error)?;
+
+                entity::object::Entity::insert(delete_marker_active_model(
+                    bucket,
+                    key,
+                    &version_id,
+                ))
+                .exec(txn)
+                .await
+                .map_err(S3Error::internal_error)?;
 
                 // Read the marker back so the caller gets the row as stored.
                 let marker_model = entity::object::Entity::find()

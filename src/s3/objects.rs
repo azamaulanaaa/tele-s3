@@ -844,7 +844,6 @@ impl<B: Backend> TeleS3<B> {
         // If we permanently deleted a version that had blobs, release them.
         if let Some(model) = deleted_opt.clone()
             && !model.is_delete_marker
-            && !is_marker
         {
             let metadata: Metadata =
                 serde_json::from_value(model.content.clone()).map_err(S3Error::internal_error)?;
@@ -926,7 +925,7 @@ impl<B: Backend> TeleS3<B> {
             Err(err) if *err.code() == S3ErrorCode::NoSuchBucket => None,
             Err(err) => return Err(err),
         };
-        let is_versioned = bucket_versioning.is_some();
+        let is_versioned = bucket_versioning.as_deref() == Some("Enabled");
 
         for obj in req.input.delete.objects.clone() {
             let vid = obj.version_id.clone();
@@ -1004,7 +1003,9 @@ impl<B: Backend> TeleS3<B> {
                     .await
                 {
                     Ok((Some(m), _)) => {
-                        all_blob_ids.extend(blob_ids);
+                        if !m.is_delete_marker {
+                            all_blob_ids.extend(blob_ids);
+                        }
                         deleted_objects.push(DeletedObject {
                             key: Some(m.id.clone()),
                             version_id: None,

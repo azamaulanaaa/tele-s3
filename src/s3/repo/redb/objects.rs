@@ -476,9 +476,11 @@ impl Repository {
 
     /// Versioned delete.
     ///
-    /// If `version_id` is Some, permanently delete that version. If None,
-    /// create a delete marker when bucket versioning is enabled. Otherwise
-    /// permanently delete the null version. Returns (`deleted_model`,
+    /// If `version_id` is Some, the code permanently deletes that version.
+    /// If None, the code creates a delete marker for Enabled or Suspended
+    /// versioning. For Suspended versioning, the marker has version id `null`
+    /// and the code removes the old null version. For an unversioned bucket,
+    /// the code deletes the null version. Returns (`deleted_model`,
     /// `is_delete_marker_created`).
     ///
     /// Every change runs in one redb write transaction. "At most one row per
@@ -857,12 +859,28 @@ fn delete_object_versioned_txn(
         return Ok((None, false));
     }
 
+    if status.as_deref() == Some("Suspended") {
+        demote_latest(txn, bucket, key).store()?;
+        let removed = delete_object_row(txn, bucket, key, "null").store()?;
+        let marker = delete_marker_row(bucket, key, "null".to_owned());
+        insert_object_row(txn, &marker).store()?;
+
+        return Ok((removed.or(Some(marker)), true));
+    }
+
     demote_latest(txn, bucket, key).store()?;
-    let version_id = uuid::Uuid::new_v4().to_string();
-    let marker = ObjectRow {
+    let marker = delete_marker_row(bucket, key, uuid::Uuid::new_v4().to_string());
+    insert_object_row(txn, &marker).store()?;
+
+    Ok((Some(marker), true))
+}
+
+/// Build a delete marker row for `bucket`, `key`, and `version_id`.
+fn delete_marker_row(bucket: &str, key: &str, version_id: String) -> ObjectRow {
+    ObjectRow {
         bucket_id: bucket.to_owned(),
         id: key.to_owned(),
-        version_id: version_id.clone(),
+        version_id,
         is_latest: true,
         is_delete_marker: true,
         size: 0,
@@ -873,10 +891,7 @@ fn delete_object_versioned_txn(
         tags: serde_json::json!([]),
         checksums: serde_json::json!({}),
         content: serde_json::json!({"item": []}),
-    };
-    insert_object_row(txn, &marker).store()?;
-
-    Ok((Some(marker), true))
+    }
 }
 
 #[cfg(test)]

@@ -1419,6 +1419,65 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::expect_used)]
+    async fn suspended_delete_releases_null_object_blob() {
+        let svc = service(false).await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .put_bucket_versioning("b", Some("Suspended".into()))
+            .await
+            .expect("suspend versioning");
+        let blob_id = crate::backend::new_publish_id();
+        svc.repo
+            .publish_object_with_new_blob(
+                blob_id.clone(),
+                None,
+                "b".into(),
+                "k".into(),
+                super::repo::ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("e1".into()),
+                    content: serde_json::json!({"item": [{"id": blob_id, "offset": 0, "size": 1}]}),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::repo::PutCondition::None,
+            )
+            .await
+            .expect("publish");
+        let reader: BoxedAsyncReader = Box::pin(futures::io::Cursor::new(b"x".to_vec()));
+        let key = svc
+            .backend
+            .write(blob_id.clone(), 1, reader)
+            .await
+            .expect("write backend blob");
+        assert_eq!(key, blob_id);
+
+        let res = svc
+            .delete_object_inner(delete_object_req("b", "k"))
+            .await
+            .expect("suspended delete");
+        assert_eq!(res.output.delete_marker, Some(true));
+        assert_eq!(res.output.version_id.as_deref(), Some("null"));
+        assert!(
+            blob_rows(&svc).await.is_empty(),
+            "removed null object must release its blob row"
+        );
+        assert!(
+            matches!(
+                svc.backend.read(blob_id, 0, None).await.expect("read blob"),
+                ReadOutcome::Missing
+            ),
+            "removed null object must delete its backend bytes"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
     async fn reconcile_orphan_blobs_removes_backend_bytes_before_rows() {
         let svc = service(true).await;
         let created_at = chrono::Local::now().to_utc() - chrono::Duration::hours(2);

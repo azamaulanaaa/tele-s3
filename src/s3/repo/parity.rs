@@ -350,6 +350,105 @@ async fn versioning_and_delete_markers_match_across_backends() {
     }
 }
 
+#[tokio::test]
+async fn suspended_delete_markers_match_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        let numbered = repo
+            .cas_put_object("b".into(), "k".into(), write("e1"), PutCondition::None)
+            .await
+            .expect("put numbered version");
+
+        repo.put_bucket_versioning("b", Some("Suspended".into()))
+            .await
+            .expect("suspend versioning");
+        let null_version = repo
+            .cas_put_object("b".into(), "k".into(), write("e2"), PutCondition::None)
+            .await
+            .expect("put null version");
+        assert_eq!(null_version, "null", "{name}");
+
+        let (removed, created) = repo
+            .delete_object_versioned("b", "k", None)
+            .await
+            .expect("suspended delete");
+        let removed = removed.expect("removed null object");
+        assert!(created, "{name}");
+        assert_eq!(removed.version_id, "null", "{name}");
+        assert!(!removed.is_delete_marker, "{name}");
+        assert_eq!(removed.etag.as_deref(), Some("e2"), "{name}");
+        assert_code(
+            repo.get_object("b", "k").await,
+            S3ErrorCode::NoSuchKey,
+            name,
+        );
+
+        let numbered_row = repo
+            .get_object_version("b", "k", &numbered)
+            .await
+            .expect("numbered version survives");
+        assert_eq!(numbered_row.version_id, numbered, "{name}");
+        let (versions, markers) = repo
+            .list_object_versions("b", None, None, None, None, Some(10))
+            .await
+            .expect("list versions");
+        assert!(
+            versions.iter().any(|row| row.version_id == numbered),
+            "{name}"
+        );
+        assert_eq!(markers.len(), 1, "{name}");
+        assert_eq!(markers[0].version_id, "null", "{name}");
+        assert!(markers[0].is_latest, "{name}");
+
+        let (removed, created) = repo
+            .delete_object_versioned("b", "k", None)
+            .await
+            .expect("second suspended delete");
+        let removed = removed.expect("removed null marker");
+        assert!(created, "{name}");
+        assert!(removed.is_delete_marker, "{name}");
+        assert_eq!(removed.version_id, "null", "{name}");
+        let (versions, markers) = repo
+            .list_object_versions("b", None, None, None, None, Some(10))
+            .await
+            .expect("list versions after second delete");
+        assert!(
+            versions.iter().any(|row| row.version_id == numbered),
+            "{name}"
+        );
+        assert_eq!(markers.len(), 1, "{name}");
+        assert_eq!(markers[0].version_id, "null", "{name}");
+        assert!(markers[0].is_latest, "{name}");
+
+        let (removed, created) = repo
+            .delete_object_versioned("b", "k", Some(&numbered))
+            .await
+            .expect("delete numbered version");
+        assert!(!created, "{name}");
+        assert_eq!(
+            removed.expect("removed numbered row").version_id,
+            numbered,
+            "{name}"
+        );
+        assert_code(
+            repo.get_object_version("b", "k", &numbered).await,
+            S3ErrorCode::NoSuchKey,
+            name,
+        );
+        let (versions, markers) = repo
+            .list_object_versions("b", None, None, None, None, Some(10))
+            .await
+            .expect("list final versions");
+        assert!(versions.is_empty(), "{name}");
+        assert_eq!(markers.len(), 1, "{name}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writes_match_across_backends() {
     use std::sync::Arc;
