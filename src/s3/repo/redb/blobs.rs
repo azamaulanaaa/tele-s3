@@ -514,30 +514,23 @@ impl Repository {
     const BLOB_DELETE_CHUNK: usize = 256;
     const BLOB_MAX_CANDIDATES: u64 = 250_000;
 
-    /// Drop blob rows older than `older_than`. The rows must be referenced
-    /// by neither an object version nor an in-progress multipart upload.
+    /// Return sorted ids of unreferenced blob rows older than `older_than`.
     ///
-    /// This is the only pass that reclaims a row left by an interrupted
-    /// publish. Such a row is invisible to every list operation. Nothing else
-    /// scans the blob table.
+    /// A row qualifies when no object version and no in-progress multipart
+    /// upload references it. This method does not delete rows.
+    /// It returns an empty list when the candidate count exceeds the cap.
     ///
-    /// The pass is bounded on every axis:
+    /// The scan is bounded:
     ///  * Candidates are read in [`Self::BLOB_SCAN_BATCH`]-row keyset pages.
     ///    The candidate set is capped at [`Self::BLOB_MAX_CANDIDATES`] ids.
     ///  * Holders are streamed in the same page size in key order. Only one
     ///    page of `content` JSON is in memory at a time.
-    ///  * Deletes are chunked. No transaction is wider than one page.
-    ///
-    /// No transaction spans the pass. Each page is its own short transaction.
     #[instrument(skip(self), level = "debug", err)]
-    pub(crate) async fn reconcile_orphan_blobs(
-        &self,
-        older_than: DateTime<Utc>,
-    ) -> S3Result<usize> {
+    pub(crate) async fn orphan_blob_ids(&self, older_than: DateTime<Utc>) -> S3Result<Vec<String>> {
         let candidates = self.orphan_blob_candidates(older_than).await?;
 
         let Some(candidates) = candidates else {
-            return Ok(0);
+            return Ok(Vec::new());
         };
 
         let mut referenced: HashSet<&str> = HashSet::new();
@@ -546,22 +539,19 @@ impl Repository {
         self.stream_multipart_blob_ids(&candidates, &mut referenced)
             .await?;
 
-        let orphans: Vec<String> = candidates
+        let mut orphans: Vec<String> = candidates
             .iter()
             .filter(|id| !referenced.contains(id.as_str()))
             .cloned()
             .collect();
+        orphans.sort_unstable();
 
-        if orphans.is_empty() {
-            return Ok(0);
-        }
-
-        self.delete_orphan_blob_rows(&orphans, older_than).await?;
-
-        Ok(orphans.len())
+        Ok(orphans)
     }
 
-    async fn delete_orphan_blob_rows(
+    /// Delete orphan blob rows older than `older_than`.
+    #[instrument(skip(self), level = "debug", err)]
+    pub(crate) async fn delete_orphan_blob_rows(
         &self,
         ids: &[String],
         older_than: DateTime<Utc>,
@@ -871,6 +861,18 @@ mod tests {
         });
     }
 
+    async fn reconcile_rows(repo: &Repository, older_than: DateTime<Utc>) -> usize {
+        let ids = repo
+            .orphan_blob_ids(older_than)
+            .await
+            .expect("orphan blob ids");
+        repo.delete_orphan_blob_rows(&ids, older_than)
+            .await
+            .expect("delete orphan blob rows");
+
+        ids.len()
+    }
+
     fn object_content(blob_id: &str) -> serde_json::Value {
         serde_json::json!({"item": [{"id": blob_id, "offset": 0, "size": 1}]})
     }
@@ -935,10 +937,7 @@ mod tests {
         .await
         .expect("in-progress upload");
 
-        let removed = repo
-            .reconcile_orphan_blobs(chrono::Local::now().to_utc())
-            .await
-            .expect("reconcile");
+        let removed = reconcile_rows(&repo, chrono::Local::now().to_utc()).await;
 
         assert_eq!(removed, 1, "only the unreferenced row may go");
         assert_eq!(
@@ -956,10 +955,11 @@ mod tests {
             .await
             .expect("register");
 
-        let removed = repo
-            .reconcile_orphan_blobs(chrono::Local::now().to_utc() - chrono::Duration::hours(1))
-            .await
-            .expect("reconcile");
+        let removed = reconcile_rows(
+            &repo,
+            chrono::Local::now().to_utc() - chrono::Duration::hours(1),
+        )
+        .await;
 
         assert_eq!(removed, 0, "a young row may still be an in-flight write");
         assert_eq!(blob_ids(&repo), ["fresh"]);
@@ -979,10 +979,7 @@ mod tests {
         seed_old_blob(&repo, "kept");
         put_object(&repo, "k", "kept").await;
 
-        let removed = repo
-            .reconcile_orphan_blobs(chrono::Local::now().to_utc())
-            .await
-            .expect("reconcile");
+        let removed = reconcile_rows(&repo, chrono::Local::now().to_utc()).await;
 
         assert_eq!(removed, total, "every unreferenced row must go");
         assert_eq!(blob_ids(&repo), ["kept"]);

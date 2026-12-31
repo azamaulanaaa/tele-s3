@@ -167,7 +167,7 @@ impl<B: Backend> TeleS3<B> {
             tracing::warn!(
                 retained = failed.len(),
                 error.type = "retained_blob_rows",
-                "blob rows kept after a failed backend delete; the start-up reconciler will drop them"
+                "blob rows kept after a failed backend delete. The start-up reconciler will retry them"
             );
         }
 
@@ -203,27 +203,61 @@ impl<B: Backend> TeleS3<B> {
         all_deleted
     }
 
-    /// Reconcile blob rows that no object version and no in-progress multipart upload references.
+    /// Delete orphan backend blobs, then delete their metadata rows.
     ///
-    /// Run this once at start-up, before the service accepts traffic. The pass has bounds and never fails fatally. The code skips an oversized database with a warning. The reconciler does not become an unbounded scan.
+    /// Run this once at start-up, before the service accepts traffic. The
+    /// pass is bounded. It never fails fatally. The code skips an oversized
+    /// database with a warning. The pass does not change publish intents.
+    ///
+    /// If a backend delete fails, the code restores the row. The row stays
+    /// available for a later pass. Only confirmed deletes drop rows.
     ///
     /// # Errors
     ///
-    /// Returns an error when a metadata store read fails.
-    /// Returns an error when the deletion of orphan rows fails.
+    /// Returns an error when a metadata store read or write fails.
     /// The failure is not fatal. The caller logs the error and continues start-up.
-    /// The pass does not change publish intents.
     pub async fn reconcile_orphan_blobs(&self) -> S3Result<usize> {
+        const BACKEND_DELETE_BATCH: usize = 8;
+
         // Anything younger than this may still belong to a write that has
         // not finished publishing.
         let older_than = chrono::Local::now().to_utc() - ORPHAN_BLOB_MIN_AGE;
 
-        self.repo.reconcile_orphan_blobs(older_than).await
+        let ids = self.repo.orphan_blob_ids(older_than).await?;
+        let mut deleted: Vec<String> = Vec::with_capacity(ids.len());
+        let mut failed: Vec<String> = Vec::new();
+
+        for chunk in ids.chunks(BACKEND_DELETE_BATCH) {
+            let results =
+                futures::future::join_all(chunk.iter().map(|id| self.backend.delete(id.clone())))
+                    .await;
+            for (id, result) in chunk.iter().zip(results) {
+                match result {
+                    Ok(()) => deleted.push(id.clone()),
+                    Err(err) => {
+                        tracing::warn!(
+                            blob_id = %id,
+                            error.type = "backend_delete",
+                            error.message = ?err,
+                            "backend delete failed for an orphan blob"
+                        );
+                        failed.push(id.clone());
+                    }
+                }
+            }
+        }
+
+        self.repo.restore_released_blob_rows(&failed).await?;
+        self.repo
+            .delete_orphan_blob_rows(&deleted, older_than)
+            .await?;
+
+        Ok(deleted.len())
     }
 
     /// Reclaim publishes that were never confirmed. Clear the intents that recorded them.
     ///
-    /// A pending intent means a publish may or may not have produced a real message holding uploaded bytes. When it did, no key came back. No blob row references those bytes. [`Self::reconcile_orphan_blobs`] cannot see them. It drops metadata rows, not backend objects. This pass closes that gap. It asks the backend what it published under the identifier the intent recorded. It deletes the result if anything is there.
+    /// A pending intent means a publish may or may not have produced a real message holding uploaded bytes. When it did, no key came back. No blob row references those bytes. [`Self::reconcile_orphan_blobs`] cannot reach them. This pass asks the backend what it published under the identifier the intent recorded. It deletes the result if anything is there.
     ///
     /// # Independent of the orphan-blob pass
     ///
@@ -614,7 +648,7 @@ mod tests {
 
     use super::*;
     use crate::backend::{BoxedAsyncReader, Memory, ReadOutcome};
-    use crate::storage::{MetadataStore, PublishIntentRow};
+    use crate::storage::{BlobRow, MetadataStore, PublishIntentRow};
 
     /// A backend whose deletes can fail on demand. The test observes release ordering.
     struct FlakyDelete {
@@ -1297,5 +1331,38 @@ mod tests {
         // nothing to do; it must not touch them either way.
         assert_eq!(svc.reconcile_orphan_blobs().await.expect("reconcile"), 0);
         assert_eq!(blob_rows(&svc).await, [1, 1]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn reconcile_orphan_blobs_keeps_rows_when_backend_delete_fails() {
+        let svc = service(true).await;
+        let created_at = chrono::Local::now().to_utc() - chrono::Duration::hours(2);
+        svc.repo.redb_store().seed_blob(&BlobRow {
+            id: "b1".into(),
+            size: 1,
+            refs: 0,
+            created_at,
+        });
+        svc.repo.redb_store().seed_blob(&BlobRow {
+            id: "b2".into(),
+            size: 1,
+            refs: i64::MIN,
+            created_at,
+        });
+
+        assert_eq!(svc.reconcile_orphan_blobs().await.expect("reconcile"), 0);
+        assert_eq!(
+            blob_rows(&svc).await,
+            [0, 0],
+            "both rows must survive the failed deletes"
+        );
+
+        svc.backend.fail_deletes(false);
+        assert_eq!(svc.reconcile_orphan_blobs().await.expect("reconcile"), 2);
+        assert!(
+            blob_rows(&svc).await.is_empty(),
+            "confirmed deletes must drop the rows"
+        );
     }
 }

@@ -539,14 +539,23 @@ impl Repository {
         }
     }
 
-    pub(crate) async fn reconcile_orphan_blobs(
-        &self,
-        older_than: DateTime<Utc>,
-    ) -> S3Result<usize> {
+    pub(crate) async fn orphan_blob_ids(&self, older_than: DateTime<Utc>) -> S3Result<Vec<String>> {
         match self {
-            Self::Redb(repo) => repo.reconcile_orphan_blobs(older_than).await,
+            Self::Redb(repo) => repo.orphan_blob_ids(older_than).await,
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
-            Self::Sql(repo) => repo.reconcile_orphan_blobs(older_than).await,
+            Self::Sql(repo) => repo.orphan_blob_ids(older_than).await,
+        }
+    }
+
+    pub(crate) async fn delete_orphan_blob_rows(
+        &self,
+        ids: &[String],
+        older_than: DateTime<Utc>,
+    ) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => repo.delete_orphan_blob_rows(ids, older_than).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.delete_orphan_blob_rows(ids, older_than).await,
         }
     }
 

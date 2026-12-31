@@ -764,18 +764,26 @@ async fn orphan_blob_reconciliation_matches_across_backends() {
         repo.register_new_blob("orphan".into(), 1)
             .await
             .expect("register orphan");
-        let removed = repo
-            .reconcile_orphan_blobs(Utc::now() + Duration::hours(1))
+        let older_than = Utc::now() + Duration::hours(1);
+        let ids = repo
+            .orphan_blob_ids(older_than)
             .await
-            .expect("reconcile");
-        assert_eq!(removed, 1, "{name}");
+            .expect("orphan blob ids");
+        assert_eq!(ids, ["orphan"], "{name}");
+        repo.delete_orphan_blob_rows(&ids, older_than)
+            .await
+            .expect("delete orphan rows");
         assert_eq!(repo.blob_ref_count("orphan").await.expect("refs"), 0);
 
-        let removed = repo
-            .reconcile_orphan_blobs(Utc::now() - Duration::hours(1))
+        repo.register_new_blob("young".into(), 1)
+            .await
+            .expect("register young blob");
+        let ids = repo
+            .orphan_blob_ids(Utc::now() - Duration::hours(1))
             .await
             .expect("young rows are spared");
-        assert_eq!(removed, 0, "{name}");
+        assert!(ids.is_empty(), "{name}");
+        assert_eq!(repo.blob_ref_count("young").await.expect("refs"), 1);
     }
 }
 

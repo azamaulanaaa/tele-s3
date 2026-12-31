@@ -491,20 +491,20 @@ impl Repository {
     const BLOB_DELETE_CHUNK: usize = 256;
     const BLOB_MAX_CANDIDATES: u64 = 250_000;
 
-    /// Drop blob rows older than `older_than`. The rows must be referenced
-    /// by neither an object version nor an in-progress multipart upload.
+    /// Return sorted ids of unreferenced blob rows older than `older_than`.
     ///
-    /// This is the only pass that reclaims a row left by an interrupted
-    /// publish. Such a row is invisible to every list operation.
+    /// A row qualifies when no object version and no in-progress multipart
+    /// upload references it. This method does not delete rows.
+    /// It returns an empty list when the candidate count exceeds the cap.
     #[instrument(skip(self), level = "debug", err)]
-    pub(crate) async fn reconcile_orphan_blobs(
+    pub(crate) async fn orphan_blob_ids(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
-    ) -> S3Result<usize> {
+    ) -> S3Result<Vec<String>> {
         let candidates = self.orphan_blob_candidates(older_than).await?;
 
         let Some(candidates) = candidates else {
-            return Ok(0);
+            return Ok(Vec::new());
         };
 
         // Ids of candidates that some holder still points at. Only these and
@@ -515,23 +515,19 @@ impl Repository {
         self.stream_multipart_blob_ids(&candidates, &mut referenced)
             .await?;
 
-        let orphans: Vec<String> = candidates
+        let mut orphans: Vec<String> = candidates
             .iter()
             .filter(|id| !referenced.contains(id.as_str()))
             .cloned()
             .collect();
+        orphans.sort_unstable();
 
-        if orphans.is_empty() {
-            return Ok(0);
-        }
-
-        self.delete_orphan_blob_rows(&orphans, older_than).await?;
-
-        Ok(orphans.len())
+        Ok(orphans)
     }
 
-    /// Delete the rows the reconciler proved unreferenced.
-    async fn delete_orphan_blob_rows(
+    /// Delete the orphan rows that the reconciler found.
+    #[instrument(skip(self), level = "debug", err)]
+    pub(crate) async fn delete_orphan_blob_rows(
         &self,
         ids: &[String],
         older_than: chrono::DateTime<chrono::Utc>,
