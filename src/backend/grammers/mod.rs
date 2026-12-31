@@ -480,6 +480,78 @@ fn next_attempt(attempt: u32, max_attempts: u32) -> Attempt {
     }
 }
 
+/// Result of one delete attempt.
+enum DeleteOutcome {
+    /// The request succeeded.
+    Success,
+    /// The request timed out.
+    Timeout(Duration),
+    /// A rate limit was recorded. The loop can retry.
+    RetryAfterFlood(Box<InvocationError>),
+    /// A fatal RPC error. The loop stops.
+    FatalRpc(Box<InvocationError>),
+}
+
+/// Run delete attempts until one succeeds or the budget runs out.
+///
+/// The closure runs one attempt and classifies its result. Timeout and flood
+/// errors can retry within `max_attempts`. A fatal RPC error stops the loop.
+/// A fake closure can test the budget without a Telegram connection.
+async fn run_delete_retry<F, Fut>(
+    max_attempts: u32,
+    mut attempt_once: F,
+) -> Result<(), BackendError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<DeleteOutcome, BackendError>>,
+{
+    let mut attempt: u32 = 0;
+
+    loop {
+        attempt += 1;
+
+        match attempt_once().await? {
+            DeleteOutcome::Success => return Ok(()),
+            DeleteOutcome::FatalRpc(err) => {
+                return Err(AttemptError::Rpc(err).into_backend_error());
+            }
+            DeleteOutcome::RetryAfterFlood(err) => match next_attempt(attempt, max_attempts) {
+                Attempt::Retry => {}
+                Attempt::Exhausted { attempts } => {
+                    warn!(
+                        operation = "delete_messages",
+                        attempts,
+                        error.type = "rpc",
+                        error.message = %err,
+                        "delete retry budget exhausted"
+                    );
+                    return Err(AttemptError::Rpc(err).into_backend_error());
+                }
+            },
+            DeleteOutcome::Timeout(timeout) => match next_attempt(attempt, max_attempts) {
+                Attempt::Retry => {
+                    warn!(
+                        operation = "delete_messages",
+                        timeout_ms = timeout.as_millis() as u64,
+                        error.type = "timeout",
+                        "delete request exceeded its deadline. The code retries it"
+                    );
+                }
+                Attempt::Exhausted { attempts } => {
+                    warn!(
+                        operation = "delete_messages",
+                        attempts,
+                        timeout_ms = timeout.as_millis() as u64,
+                        error.type = "timeout",
+                        "delete retry budget exhausted"
+                    );
+                    return Err(AttemptError::Timeout(timeout).into_backend_error());
+                }
+            },
+        }
+    }
+}
+
 /// Outcome of one outbound Telegram request.
 ///
 /// The concurrency bound and the per-request deadline have been applied.
@@ -488,9 +560,8 @@ enum AttemptError {
     Rpc(Box<InvocationError>),
     /// The request outlived its deadline.
     ///
-    /// Not retryable. The server may still complete a request we stopped
-    /// waiting for. Re-sending it is not always safe. A timed-out
-    /// `send_message` would duplicate the message.
+    /// The caller decides whether to retry. The operation must be idempotent.
+    /// A timed-out `send_message` would duplicate the message.
     Timeout(Duration),
 }
 
@@ -1693,13 +1764,29 @@ impl Backend for Grammers {
         };
 
         // Deleting a message that is already gone succeeds server-side. So
-        // every attempt carries the same request. The loop stays bounded by
-        // the attempt budget.
-        self.retry_rpc("delete_messages", || async {
-            self.client
-                .delete_messages(self.peer, &[message_id])
+        // every attempt carries the same request. The loop retries timeouts
+        // for this idempotent operation. The loop stays bounded by the
+        // attempt budget.
+        run_delete_retry(self.limits.max_attempts, || async {
+            self.check_flood_wait("delete_messages").await?;
+
+            match self
+                .attempt(
+                    "delete_messages",
+                    self.client.delete_messages(self.peer, &[message_id]),
+                )
                 .await
-                .map(|_deleted| ())
+            {
+                Ok(_deleted) => Ok(DeleteOutcome::Success),
+                Err(AttemptError::Timeout(timeout)) => Ok(DeleteOutcome::Timeout(timeout)),
+                Err(AttemptError::Rpc(err)) => {
+                    if self.catch_flood_error(&err, "delete_messages").await? {
+                        Ok(DeleteOutcome::RetryAfterFlood(err))
+                    } else {
+                        Ok(DeleteOutcome::FatalRpc(err))
+                    }
+                }
+            }
         })
         .await
     }
@@ -1989,6 +2076,61 @@ mod tests {
     #[allow(clippy::expect_used)]
     fn a_single_attempt_budget_never_retries() {
         assert_eq!(next_attempt(1, 1), Attempt::Exhausted { attempts: 1 });
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn delete_timeouts_retry_until_the_budget_exhausts() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let calls = AtomicU32::new(0);
+        let timeout = Duration::from_secs(5);
+        let result = run_delete_retry(3, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(DeleteOutcome::Timeout(timeout))
+        })
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let err = result.expect_err("timeouts must fail after the budget");
+        let source = std::error::Error::source(&err).expect("timeout error carries a source");
+        assert!(source.to_string().contains("deadline"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn delete_retry_stops_on_first_success() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let calls = AtomicU32::new(0);
+        run_delete_retry(3, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(DeleteOutcome::Success)
+        })
+        .await
+        .expect("delete succeeds");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn delete_retry_stops_on_second_call_success() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let calls = AtomicU32::new(0);
+        run_delete_retry(3, || async {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Ok(DeleteOutcome::Timeout(Duration::from_secs(1)))
+            } else {
+                Ok(DeleteOutcome::Success)
+            }
+        })
+        .await
+        .expect("delete succeeds on retry");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
