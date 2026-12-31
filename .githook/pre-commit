@@ -3,5 +3,10 @@
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
+if [ -f "$HOME/.config/cakwe/env" ]; then
+  # shellcheck source=/dev/null
+  . "$HOME/.config/cakwe/env"
+fi
+
 cakwe run --file .cakwe/check.yaml
 exec cakwe run --file .cakwe/test.yaml
