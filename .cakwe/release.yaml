@@ -1,0 +1,93 @@
+# Build the tele-s3 release binary inside a guest on the cakwe server.
+#
+# Run from the repository root:
+#   cakwe run --file .cakwe/release.yaml
+#
+# Bootstrap installs curl, git, ca-certificates, build-essential, and
+# pkg-config with apt, then installs mise. mise install provides the repo
+# toolchain. The build step compiles the dist release profile for the host
+# platform. The copy and report steps place the binary in the output volume.
+#
+# Volumes hold the large consumers. The apt cache and mise volumes are shared
+# with the other jobs on the server. The cargo cache volume holds this repo's
+# cargo registry and crate sources between runs. The release target stays on
+# the guest root disk so the shared cargo cache does not grow past its limit.
+# The shared mise volume already has Rust 1.100.1, so the job pins that
+# toolchain instead of adding a second toolchain to the shared volume. The
+# output volume holds the release binary. Export it with:
+#   cakwe volume export tele-s3-out target/release-artifacts
+version: "1"
+image: debian:13-slim
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  HOME: "/root"
+  MISE_CACHE_DIR: "/root/.local/share/mise/cache"
+  MISE_RUST_VERSION: "1.100.1"
+  RUSTUP_HOME: "/root/.local/share/mise/rustup"
+  TMPDIR: "/tmp"
+  CARGO_HOME: "/cargo-cache/cargo-home"
+  CARGO_TARGET_DIR: "/release-target"
+  PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+resources:
+  vcpus: 4
+  memory: 8GiB
+  disk: 8GiB
+  network: true
+data:
+  - dir: ..
+    path: /work
+volumes:
+  - name: mise-cache
+    path: /root/.local/share/mise
+    size: 12GiB
+  - name: debian-13-apt-cache
+    path: /var/cache/apt/archives
+    size: 2GiB
+  - name: tele-s3-cargo-cache
+    path: /cargo-cache
+    size: 8GiB
+steps:
+  - name: bootstrap
+    cmd: ["mkdir", "-p", "/root/.local/share/mise"]
+  - name: apt-update
+    cmd: ["apt-get", "update"]
+  - name: apt-install
+    cmd: ["apt-get", "install", "-y", "--no-install-recommends", "curl", "git", "ca-certificates", "build-essential", "pkg-config"]
+  - name: mise-download
+    cmd: ["curl", "-fsSL", "https://mise.run", "-o", "/tmp/mise-install.sh"]
+  - name: mise-install
+    env:
+      MISE_INSTALL_PATH: "/usr/local/bin/mise"
+      MISE_VERSION: "2026.12.21"
+    cmd: ["sh", "/tmp/mise-install.sh"]
+  - name: install-tools
+    cmd: ["mise", "install", "rust"]
+    timeout: "1800s"
+  - name: build
+    cmd: ["cargo", "build", "--locked", "--profile", "dist"]
+    timeout: "3600s"
+    volumes:
+      - name: tele-s3-out
+        path: /out
+        size: 1GiB
+        fresh: true
+  - name: copy
+    cmd: ["cp", "/release-target/dist/tele-s3", "/out/tele-s3"]
+    volumes:
+      - name: tele-s3-out
+        path: /out
+        size: 1GiB
+  - name: report
+    cmd: ["ls", "-lh", "/out"]
+    volumes:
+      - name: tele-s3-out
+        path: /out
+        size: 1GiB
+  - name: report-hash
+    cmd: ["sha256sum", "/out/tele-s3"]
+    volumes:
+      - name: tele-s3-out
+        path: /out
+        size: 1GiB

@@ -1,0 +1,109 @@
+# Run the repository checks inside a guest on the cakwe server.
+#
+# Run from the repository root:
+#   cakwe run --file .cakwe/check.yaml
+#
+# Bootstrap installs curl, git, ca-certificates, build-essential, and
+# pkg-config with apt, then installs mise. mise install provides the tools
+# from mise.toml. Each check runs in its own step with the mise shims on
+# PATH. The test job (.cakwe/test.yaml) runs the Rust test suite separately.
+#
+# Volumes hold the large consumers. The apt cache and mise volumes are shared
+# with the other jobs on the server. The cargo cache volume holds this repo's
+# cargo registry and clippy artifacts between runs. The shared mise volume
+# already has Rust 1.100.1, so the job pins that toolchain instead of adding a
+# second toolchain to the shared volume.
+version: "1"
+image: debian:13-slim
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  HOME: "/root"
+  MISE_CACHE_DIR: "/root/.local/share/mise/cache"
+  MISE_RUST_VERSION: "1.100.1"
+  RUSTUP_HOME: "/root/.local/share/mise/rustup"
+  TMPDIR: "/tmp"
+  CARGO_HOME: "/cargo-cache/cargo-home"
+  CARGO_TARGET_DIR: "/cargo-cache/target"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+resources:
+  vcpus: 4
+  memory: 8GiB
+  disk: 8GiB
+  network: true
+data:
+  - dir: ..
+    path: /work
+volumes:
+  - name: mise-cache
+    path: /root/.local/share/mise
+    size: 12GiB
+  - name: debian-13-apt-cache
+    path: /var/cache/apt/archives
+    size: 2GiB
+  - name: tele-s3-cargo-cache
+    path: /cargo-cache
+    size: 8GiB
+steps:
+  - name: bootstrap
+    cmd: ["mkdir", "-p", "/root/.local/share/mise"]
+  - name: apt-update
+    cmd: ["apt-get", "update"]
+  - name: apt-install
+    cmd: ["apt-get", "install", "-y", "--no-install-recommends", "curl", "git", "ca-certificates", "build-essential", "pkg-config"]
+  - name: mise-download
+    cmd: ["curl", "-fsSL", "https://mise.run", "-o", "/tmp/mise-install.sh"]
+  - name: mise-install
+    env:
+      MISE_INSTALL_PATH: "/usr/local/bin/mise"
+      MISE_VERSION: "2026.12.21"
+    cmd: ["sh", "/tmp/mise-install.sh"]
+  - name: install-tools
+    cmd: ["mise", "install"]
+    timeout: "1800s"
+  - name: trust-checkout
+    cmd: ["git", "config", "--global", "--add", "safe.directory", "/work"]
+  - name: bash
+    cmd: ["bash", "scripts/check-bash.sh"]
+  - name: shfmt
+    cmd: ["bash", "scripts/check-shfmt.sh"]
+  - name: commits
+    cmd: ["bash", "scripts/check-commits.sh"]
+  - name: markdown
+    cmd: ["bash", "scripts/check-markdown.sh"]
+  - name: hadolint
+    cmd: ["bash", "scripts/check-hadolint.sh"]
+  - name: dockerfmt
+    cmd: ["bash", "scripts/check-dockerfmt.sh"]
+  - name: dclint
+    cmd: ["bash", "scripts/check-dclint.sh"]
+  - name: editorconfig
+    cmd: ["bash", "scripts/check-editorconfig.sh"]
+  - name: gitleaks
+    cmd: ["bash", "scripts/check-gitleaks.sh"]
+  - name: jactionlint
+    cmd: ["bash", "scripts/check-jactionlint.sh"]
+  - name: zizmor
+    cmd: ["bash", "scripts/check-zizmor.sh"]
+  - name: mise
+    cmd: ["bash", "scripts/check-mise.sh"]
+  - name: rustfmt
+    cmd: ["bash", "scripts/check-rustfmt.sh"]
+  - name: clippy
+    cmd: ["bash", "scripts/check-clippy.sh"]
+    timeout: "1800s"
+  - name: cargo-deny-bans
+    cmd: ["bash", "scripts/check-cargo-deny-bans.sh"]
+    timeout: "900s"
+  - name: cargo-deny-licenses
+    cmd: ["bash", "scripts/check-cargo-deny-licenses.sh"]
+    timeout: "900s"
+  - name: cargo-deny-sources
+    cmd: ["bash", "scripts/check-cargo-deny-sources.sh"]
+    timeout: "900s"
+  - name: cargo-deny-advisories
+    cmd: ["bash", "scripts/check-cargo-deny-advisories.sh"]
+    timeout: "900s"

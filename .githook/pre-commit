@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Run the checks before each commit.
+# Run the checks and tests before each commit.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
-exec scripts/ci.sh
+cakwe run --file .cakwe/check.yaml
+exec cakwe run --file .cakwe/test.yaml

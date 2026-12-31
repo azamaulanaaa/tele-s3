@@ -1,0 +1,95 @@
+# Run the Rust test suite inside a guest on the cakwe server.
+#
+# Run from the repository root:
+#   cakwe run --file .cakwe/test.yaml
+#
+# Bootstrap installs curl, git, ca-certificates, build-essential, and
+# pkg-config with apt, then installs mise. The test step runs cargo test with
+# this repository's cargo cache.
+#
+# Volumes hold the large consumers. The apt cache and mise volumes are shared
+# with the other jobs on the server. The cargo cache volume holds this repo's
+# cargo registry and build artifacts between runs. The shared mise volume
+# already has Rust 1.100.1, so the job pins that toolchain instead of adding a
+# second toolchain to the shared volume.
+version: "1"
+image: debian:13-slim
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  HOME: "/root"
+  MISE_CACHE_DIR: "/root/.local/share/mise/cache"
+  MISE_RUST_VERSION: "1.100.1"
+  RUSTUP_HOME: "/root/.local/share/mise/rustup"
+  TMPDIR: "/tmp"
+  PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+resources:
+  vcpus: 4
+  memory: 8GiB
+  disk: 8GiB
+  network: true
+data:
+  - dir: ..
+    path: /work
+steps:
+  - name: bootstrap
+    cmd: ["mkdir", "-p", "/root/.local/share/mise"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: apt-update
+    cmd: ["apt-get", "update"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+  - name: apt-install
+    cmd: ["apt-get", "install", "-y", "--no-install-recommends", "curl", "git", "ca-certificates", "build-essential", "pkg-config"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-download
+    cmd: ["curl", "-fsSL", "https://mise.run", "-o", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-install
+    env:
+      MISE_INSTALL_PATH: "/usr/local/bin/mise"
+      MISE_VERSION: "2026.12.21"
+    cmd: ["sh", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: install-tools
+    env:
+      CARGO_HOME: "/root/.local/share/mise/cargo-home"
+    cmd: ["mise", "install", "rust"]
+    timeout: "1800s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: test
+    env:
+      CARGO_HOME: "/cargo-cache/cargo-home"
+      CARGO_TARGET_DIR: "/cargo-cache/target"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    cmd: ["cargo", "test", "--locked"]
+    timeout: "3600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: tele-s3-cargo-cache
+        path: /cargo-cache
+        size: 8GiB
