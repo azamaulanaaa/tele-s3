@@ -103,14 +103,23 @@ impl<B: Backend> TeleS3<B> {
         Ok(Self { backend, repo })
     }
 
-    /// Release metadata references. Hard-delete blobs whose reference count reached zero.
+    /// Release metadata references and delete zero-count backend blobs.
     ///
-    /// The backend delete runs before the bookkeeping drops. The code observes its outcome. Only ids the backend confirms as removed lose their row. An id whose delete failed keeps its row. The blob stays accounted for. It does not become invisible data that nothing retries.
-    ///
-    /// The claim before the backend call is atomic. A concurrent acquirer either takes the blob first, and then the claim fails. Or it meets the claim and fails its own acquire. The bytes can never disappear under a reference created after the delete.
-    ///
-    /// Backend deletion failures never fail the user request. Cleanup stays best-effort. The code logs failures. Refcount bookkeeping failures propagate.
+    /// Backend delete failures do not fail this call. The function logs each
+    /// failure and keeps the row for a later cleanup.
     async fn release_blobs(&self, ids: Vec<String>) -> S3Result<()> {
+        let _failed = self.release_blobs_reporting(ids).await?;
+
+        Ok(())
+    }
+
+    /// Release metadata references and delete zero-count backend blobs.
+    ///
+    /// The backend delete runs before the row delete. An id whose backend
+    /// delete fails keeps its row and returns in the failed list. Refcount
+    /// bookkeeping failures propagate. The claim is atomic, so an acquire
+    /// cannot race the backend delete.
+    async fn release_blobs_reporting(&self, ids: Vec<String>) -> S3Result<Vec<String>> {
         const BACKEND_DELETE_BATCH: usize = 8;
 
         let released = self.repo.release_blob_refs(&ids).await?;
@@ -138,7 +147,7 @@ impl<B: Backend> TeleS3<B> {
         let claimed = self.repo.claim_released_blob_rows(&candidates).await?;
 
         if claimed.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let mut deleted: Vec<String> = Vec::with_capacity(claimed.len());
@@ -171,7 +180,7 @@ impl<B: Backend> TeleS3<B> {
             );
         }
 
-        Ok(())
+        Ok(failed)
     }
 
     /// Delete backend blobs that were written but never recorded in the metadata store. A publish rejected before its transaction leaves such blobs.
@@ -210,11 +219,13 @@ impl<B: Backend> TeleS3<B> {
     /// database with a warning. The pass does not change publish intents.
     ///
     /// If a backend delete fails, the code restores the row. The row stays
-    /// available for a later pass. Only confirmed deletes drop rows.
+    /// available for a later pass. Only confirmed deletes drop rows. The pass
+    /// returns an error when any backend delete fails.
     ///
     /// # Errors
     ///
     /// Returns an error when a metadata store read or write fails.
+    /// Returns an error when a backend delete fails.
     /// The failure is not fatal. The caller logs the error and continues start-up.
     pub async fn reconcile_orphan_blobs(&self) -> S3Result<usize> {
         const BACKEND_DELETE_BATCH: usize = 8;
@@ -251,6 +262,12 @@ impl<B: Backend> TeleS3<B> {
         self.repo
             .delete_orphan_blob_rows(&deleted, older_than)
             .await?;
+
+        if !failed.is_empty() {
+            return Err(S3Error::internal_error(std::io::Error::other(
+                "backend delete failed for orphan blob rows",
+            )));
+        }
 
         Ok(deleted.len())
     }
@@ -1333,9 +1350,76 @@ mod tests {
         assert_eq!(blob_rows(&svc).await, [1, 1]);
     }
 
+    fn delete_object_req(bucket: &str, key: &str) -> S3Request<DeleteObjectInput> {
+        S3Request {
+            input: DeleteObjectInput {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            },
+            method: http::Method::DELETE,
+            uri: format!("/{bucket}/{key}").parse().expect("uri"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::default(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::expect_used)]
-    async fn reconcile_orphan_blobs_keeps_rows_when_backend_delete_fails() {
+    async fn delete_object_retries_pending_released_rows() {
+        let svc = service(true).await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .publish_object_with_new_blob(
+                "b1".into(),
+                None,
+                "b".into(),
+                "k".into(),
+                super::repo::ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("e1".into()),
+                    content: serde_json::json!({"item": [{"id": "b1", "offset": 0, "size": 1}]}),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::repo::PutCondition::None,
+            )
+            .await
+            .expect("publish");
+
+        let err = svc
+            .delete_object_inner(delete_object_req("b", "k"))
+            .await
+            .expect_err("failed backend delete must fail the request");
+        assert_eq!(*err.code(), s3s::S3ErrorCode::InternalError);
+        assert_eq!(
+            blob_rows(&svc).await,
+            [0],
+            "released row must remain after a failed backend delete"
+        );
+
+        svc.backend.fail_deletes(false);
+        svc.delete_object_inner(delete_object_req("b", "k"))
+            .await
+            .expect("retry succeeds");
+        assert!(
+            blob_rows(&svc).await.is_empty(),
+            "retry must delete the pending released row"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn reconcile_orphan_blobs_removes_backend_bytes_before_rows() {
         let svc = service(true).await;
         let created_at = chrono::Local::now().to_utc() - chrono::Duration::hours(2);
         svc.repo.redb_store().seed_blob(&BlobRow {
@@ -1351,7 +1435,9 @@ mod tests {
             created_at,
         });
 
-        assert_eq!(svc.reconcile_orphan_blobs().await.expect("reconcile"), 0);
+        svc.reconcile_orphan_blobs()
+            .await
+            .expect_err("a failed backend delete must fail the pass");
         assert_eq!(
             blob_rows(&svc).await,
             [0, 0],

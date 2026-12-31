@@ -491,11 +491,13 @@ impl Repository {
     const BLOB_DELETE_CHUNK: usize = 256;
     const BLOB_MAX_CANDIDATES: u64 = 250_000;
 
-    /// Return sorted ids of unreferenced blob rows older than `older_than`.
+    /// Return sorted ids of unreferenced blob rows with zero references or an
+    /// age past `older_than`.
     ///
     /// A row qualifies when no object version and no in-progress multipart
-    /// upload references it. This method does not delete rows.
-    /// It returns an empty list when the candidate count exceeds the cap.
+    /// upload references it. A released row can retry at any age. This method
+    /// does not delete rows. It returns an empty list when the candidate count
+    /// exceeds the cap.
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn orphan_blob_ids(
         &self,
@@ -525,7 +527,7 @@ impl Repository {
         Ok(orphans)
     }
 
-    /// Delete the orphan rows that the reconciler found.
+    /// Delete orphan rows with zero references or an age past `older_than`.
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn delete_orphan_blob_rows(
         &self,
@@ -535,7 +537,11 @@ impl Repository {
         for chunk in ids.chunks(Self::BLOB_DELETE_CHUNK) {
             entity::blob::Entity::delete_many()
                 .filter(entity::blob::Column::Id.is_in(chunk.to_vec()))
-                .filter(entity::blob::Column::CreatedAt.lt(older_than))
+                .filter(
+                    Condition::any()
+                        .add(entity::blob::Column::CreatedAt.lt(older_than))
+                        .add(entity::blob::Column::Refs.lte(0)),
+                )
                 .exec(&self.db)
                 .await
                 .map_err(S3Error::internal_error)?;
@@ -544,8 +550,8 @@ impl Repository {
         Ok(())
     }
 
-    /// Ids of blob rows old enough to be garbage. Returns `None` when the set
-    /// would exceed the reconciliation cap.
+    /// Ids of blob rows that are old enough or released. Returns `None` when
+    /// the set would exceed the reconciliation cap.
     async fn orphan_blob_candidates(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
@@ -557,7 +563,11 @@ impl Repository {
             let page = entity::blob::Entity::find()
                 .select_only()
                 .column(entity::blob::Column::Id)
-                .filter(entity::blob::Column::CreatedAt.lt(older_than))
+                .filter(
+                    Condition::any()
+                        .add(entity::blob::Column::CreatedAt.lt(older_than))
+                        .add(entity::blob::Column::Refs.lte(0)),
+                )
                 .apply_if(cursor.as_ref(), |query, c| {
                     query.filter(entity::blob::Column::Id.gt(c))
                 })

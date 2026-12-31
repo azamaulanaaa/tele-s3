@@ -514,11 +514,13 @@ impl Repository {
     const BLOB_DELETE_CHUNK: usize = 256;
     const BLOB_MAX_CANDIDATES: u64 = 250_000;
 
-    /// Return sorted ids of unreferenced blob rows older than `older_than`.
+    /// Return sorted ids of unreferenced blob rows with zero references or an
+    /// age past `older_than`.
     ///
     /// A row qualifies when no object version and no in-progress multipart
-    /// upload references it. This method does not delete rows.
-    /// It returns an empty list when the candidate count exceeds the cap.
+    /// upload references it. A released row can retry at any age. This method
+    /// does not delete rows. It returns an empty list when the candidate count
+    /// exceeds the cap.
     ///
     /// The scan is bounded:
     ///  * Candidates are read in [`Self::BLOB_SCAN_BATCH`]-row keyset pages.
@@ -549,7 +551,7 @@ impl Repository {
         Ok(orphans)
     }
 
-    /// Delete orphan blob rows older than `older_than`.
+    /// Delete orphan blob rows with zero references or an age past `older_than`.
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn delete_orphan_blob_rows(
         &self,
@@ -567,7 +569,7 @@ impl Repository {
                             let Some(row) = blob_row(&table, id).store()? else {
                                 continue;
                             };
-                            if row.created_at < older_than {
+                            if row.created_at < older_than || row.refs <= 0 {
                                 table.remove(id.as_str()).store()?;
                             }
                         }
@@ -582,8 +584,8 @@ impl Repository {
         Ok(())
     }
 
-    /// Ids of blob rows old enough to be garbage. Returns `None` when the set
-    /// would exceed the reconciliation cap.
+    /// Ids of blob rows that are old enough or released. Returns `None` when
+    /// the set would exceed the reconciliation cap.
     async fn orphan_blob_candidates(
         &self,
         older_than: DateTime<Utc>,
@@ -595,7 +597,7 @@ impl Repository {
             let cursor_page = cursor.clone();
             let page = self
                 .store
-                .run(move |db| -> S3Result<Vec<(String, DateTime<Utc>)>> {
+                .run(move |db| -> S3Result<Vec<(String, DateTime<Utc>, i64)>> {
                     let txn = db.begin_read().store()?;
                     let table = txn.open_table(BLOBS).store()?;
                     let start: Bound<&str> = cursor_page
@@ -607,7 +609,7 @@ impl Repository {
                         let (key, value) = entry.store()?;
                         let id = key.value().to_owned();
                         let row: BlobRow = decode(value.value()).store()?;
-                        page.push((id, row.created_at));
+                        page.push((id, row.created_at, row.refs));
                         if page.len() as u64 == Self::BLOB_SCAN_BATCH {
                             break;
                         }
@@ -617,13 +619,13 @@ impl Repository {
                 })
                 .await?;
 
-            let Some((last, _)) = page.last() else {
+            let Some((last, _, _)) = page.last() else {
                 break;
             };
             cursor = Some(last.clone());
 
-            for (id, created_at) in page {
-                if created_at < older_than {
+            for (id, created_at, refs) in page {
+                if created_at < older_than || refs <= 0 {
                     candidates.insert(id);
                 }
             }
@@ -963,6 +965,28 @@ mod tests {
 
         assert_eq!(removed, 0, "a young row may still be an in-flight write");
         assert_eq!(blob_ids(&repo), ["fresh"]);
+    }
+
+    #[tokio::test]
+    async fn reconciler_includes_young_released_rows_but_not_young_live_rows() {
+        let repo = repo().await;
+        repo.register_new_blob("released".into(), 1)
+            .await
+            .expect("register released");
+        repo.register_new_blob("live".into(), 1)
+            .await
+            .expect("register live");
+        repo.release_blob_refs(&["released".to_string()])
+            .await
+            .expect("release");
+
+        let older_than = chrono::Local::now().to_utc() - chrono::Duration::hours(1);
+        let ids = repo
+            .orphan_blob_ids(older_than)
+            .await
+            .expect("orphan blob ids");
+
+        assert_eq!(ids, ["released"]);
     }
 
     #[tokio::test]

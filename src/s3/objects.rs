@@ -849,9 +849,17 @@ impl<B: Backend> TeleS3<B> {
             let metadata: Metadata =
                 serde_json::from_value(model.content.clone()).map_err(S3Error::internal_error)?;
             let ids: Vec<String> = metadata.item.iter().map(|item| item.id.clone()).collect();
-            self.release_blobs(ids).await?;
+            let failed = self.release_blobs_reporting(ids).await?;
+            if !failed.is_empty() {
+                return Err(S3Error::internal_error(std::io::Error::other(
+                    "backend delete failed for released object blobs",
+                )));
+            }
         }
         // If we created a delete marker, `deleted_opt` is the marker; no blobs to release.
+        if deleted_opt.is_none() && !is_marker {
+            self.reconcile_orphan_blobs().await?;
+        }
 
         let response_version_id = deleted_opt.as_ref().map(|m| m.version_id.clone());
         let delete_marker = if is_marker { Some(true) } else { None };
@@ -907,6 +915,7 @@ impl<B: Backend> TeleS3<B> {
         let mut deleted_objects: Vec<DeletedObject> = Vec::new();
         let mut all_blob_ids: Vec<String> = Vec::new();
         let mut errors: Vec<Error> = Vec::new();
+        let mut saw_missing = false;
         // A missing bucket is a real S3 answer, not a database fault: it is
         // reported per key below alongside every other per-key failure. Only a
         // genuine repository error aborts the whole request -- letting one
@@ -954,6 +963,7 @@ impl<B: Backend> TeleS3<B> {
                     Ok((None, _)) => {
                         // Idempotent delete of non-existent key: S3 still
                         // reports the key as deleted.
+                        saw_missing = true;
                         deleted_objects.push(DeletedObject {
                             key: Some(obj.key.clone()),
                             version_id: vid.clone(),
@@ -963,6 +973,7 @@ impl<B: Backend> TeleS3<B> {
                     Err(e) if *e.code() == S3ErrorCode::NoSuchKey => {
                         // Permanent delete of a non-existent version is
                         // idempotent: report as deleted.
+                        saw_missing = true;
                         deleted_objects.push(DeletedObject {
                             key: Some(obj.key.clone()),
                             version_id: vid.clone(),
@@ -1001,6 +1012,7 @@ impl<B: Backend> TeleS3<B> {
                         });
                     }
                     Ok((None, _)) => {
+                        saw_missing = true;
                         deleted_objects.push(DeletedObject {
                             key: Some(obj.key.clone()),
                             version_id: obj.version_id.clone(),
@@ -1008,6 +1020,7 @@ impl<B: Backend> TeleS3<B> {
                         });
                     }
                     Err(e) if *e.code() == S3ErrorCode::NoSuchKey => {
+                        saw_missing = true;
                         deleted_objects.push(DeletedObject {
                             key: Some(obj.key.clone()),
                             version_id: obj.version_id.clone(),
@@ -1021,10 +1034,18 @@ impl<B: Backend> TeleS3<B> {
             }
         }
 
-        // Release blobs of permanently deleted data versions (best-effort
-        // GC of shared blobs is scoped to these ids by release_blobs).
+        // Release blobs of permanently deleted data versions. GC of shared
+        // blobs is scoped to these ids.
         if !all_blob_ids.is_empty() {
-            self.release_blobs(all_blob_ids).await?;
+            let failed = self.release_blobs_reporting(all_blob_ids).await?;
+            if !failed.is_empty() {
+                return Err(S3Error::internal_error(std::io::Error::other(
+                    "backend delete failed for released object blobs",
+                )));
+            }
+        }
+        if saw_missing {
+            self.reconcile_orphan_blobs().await?;
         }
 
         let quiet = req.input.delete.quiet.unwrap_or(false);
