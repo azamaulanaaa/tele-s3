@@ -650,6 +650,8 @@ impl Repository {
         key: &str,
         version_id: Option<&str>,
     ) -> S3Result<(Option<ObjectRow>, bool)> {
+        let bucket_model = Self::get_bucket_txn(txn, bucket).await?;
+        let status = bucket_model.versioning_status;
         if let Some(vid) = version_id {
             let model_opt = entity::object::Entity::find()
                 .filter(entity::object::Column::BucketId.eq(bucket))
@@ -660,7 +662,7 @@ impl Repository {
                 .map_err(S3Error::internal_error)?;
 
             let Some(model) = model_opt else {
-                return Err(S3Error::new(S3ErrorCode::NoSuchKey));
+                return Ok((None, false));
             };
 
             let was_latest = model.is_latest;
@@ -696,8 +698,6 @@ impl Repository {
 
             Ok((Some(model.try_into()?), false))
         } else {
-            let bucket_model = Self::get_bucket_txn(txn, bucket).await?;
-            let status = bucket_model.versioning_status;
             if status.is_none() {
                 let m = entity::object::Entity::find()
                     .filter(entity::object::Column::BucketId.eq(bucket))

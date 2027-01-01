@@ -916,18 +916,6 @@ fn delete_object_versioned_txn(
     key: &str,
     version_id: Option<&str>,
 ) -> S3Result<(Option<ObjectRow>, bool)> {
-    if let Some(version_id) = version_id {
-        let model = delete_object_row(txn, bucket, key, version_id)
-            .store()?
-            .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey))?;
-
-        if model.is_latest {
-            promote_newest(txn, bucket, key).store()?;
-        }
-
-        return Ok((Some(model), false));
-    }
-
     let status = {
         let buckets = txn.open_table(BUCKETS).store()?;
         bucket_row(&buckets, bucket)
@@ -935,6 +923,18 @@ fn delete_object_versioned_txn(
             .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchBucket))?
             .versioning_status
     };
+
+    if let Some(version_id) = version_id {
+        let Some(model) = delete_object_row(txn, bucket, key, version_id).store()? else {
+            return Ok((None, false));
+        };
+
+        if model.is_latest {
+            promote_newest(txn, bucket, key).store()?;
+        }
+
+        return Ok((Some(model), false));
+    }
 
     if status.is_none() {
         let model = delete_object_row(txn, bucket, key, "null").store()?;
@@ -1471,18 +1471,19 @@ mod tests {
         versioned_bucket(&repo).await;
         seed_version(&repo, "v1", "2024-01-01T00:00:00Z", true);
 
-        let err = repo
+        let (removed, created) = repo
             .delete_object_versioned("b", "k", Some("nope"))
             .await
-            .expect_err("unknown version must fail");
-        assert!(
-            format!("{err:?}").contains("NoSuchKey"),
-            "expected NoSuchKey, got {err:?}"
-        );
+            .expect("unknown version delete is idempotent");
+        assert!(removed.is_none());
+        assert!(!created);
 
         let rows = rows_for_key(&repo);
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].is_latest, "v1 stays latest after a failed delete");
+        assert!(
+            rows[0].is_latest,
+            "v1 stays latest after an idempotent delete"
+        );
     }
 
     #[tokio::test]

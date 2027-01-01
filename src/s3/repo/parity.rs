@@ -581,6 +581,19 @@ async fn versioning_and_delete_markers_match_across_backends() {
             .await
             .expect("older version is promoted");
         assert_eq!(remaining.version_id, first, "{name}");
+
+        let (missing, created) = repo
+            .delete_object_versioned("b", "k", Some("missing-version"))
+            .await
+            .expect("unknown version delete is idempotent");
+        assert!(missing.is_none(), "{name}");
+        assert!(!created, "{name}");
+        assert_code(
+            repo.delete_object_versioned("missing-bucket", "k", Some("v1"))
+                .await,
+            S3ErrorCode::NoSuchBucket,
+            name,
+        );
     }
 }
 

@@ -830,8 +830,16 @@ impl<B: Backend> TeleS3<B> {
             self.reconcile_orphan_blobs().await?;
         }
 
-        let response_version_id = deleted_opt.as_ref().map(|m| m.version_id.clone());
-        let delete_marker = if is_marker { Some(true) } else { None };
+        let removed_delete_marker = deleted_opt.as_ref().is_some_and(|m| m.is_delete_marker);
+        let response_version_id = deleted_opt
+            .as_ref()
+            .map(|m| m.version_id.clone())
+            .or_else(|| version_id_opt.clone());
+        let delete_marker = if is_marker || removed_delete_marker {
+            Some(true)
+        } else {
+            None
+        };
 
         let res = S3Response::new(DeleteObjectOutput {
             version_id: response_version_id,
@@ -2129,6 +2137,71 @@ mod tests {
             !debug.contains("x-amz-delete-marker"),
             "plain missing key must not claim a marker: {debug}"
         );
+    }
+
+    fn delete_req(
+        bucket: &str,
+        key: &str,
+        version_id: Option<String>,
+    ) -> S3Request<DeleteObjectInput> {
+        S3Request {
+            input: DeleteObjectInput {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                version_id,
+                ..Default::default()
+            },
+            method: http::Method::DELETE,
+            uri: format!("/{bucket}/{key}").parse().expect("uri"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::default(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn delete_explicit_marker_reports_marker_and_unknown_versions_are_idempotent() {
+        let svc = test_service().await;
+        let marker_vid = versioned_bucket_with_marker(&svc).await;
+        let res = svc
+            .delete_object_inner(delete_req("b", "k", Some(marker_vid.clone())))
+            .await
+            .expect("delete marker version");
+        assert_eq!(res.output.delete_marker, Some(true));
+        assert_eq!(res.output.version_id.as_deref(), Some(marker_vid.as_str()));
+        let restored = svc
+            .repo
+            .get_object("b", "k")
+            .await
+            .expect("promoted object");
+        assert!(!restored.is_delete_marker);
+
+        let res = svc
+            .delete_object_inner(delete_req("b", "k", Some("missing".into())))
+            .await
+            .expect("unknown version id is idempotent");
+        assert_eq!(res.output.delete_marker, None);
+        assert_eq!(res.output.version_id.as_deref(), Some("missing"));
+
+        let missing = svc
+            .delete_object_inner(delete_req("missing-bucket", "k", Some("v1".into())))
+            .await
+            .expect_err("missing bucket must fail");
+        assert_eq!(*missing.code(), S3ErrorCode::NoSuchBucket);
+
+        svc.repo
+            .create_bucket("plain".into(), None)
+            .await
+            .expect("create unversioned bucket");
+        let res = svc
+            .delete_object_inner(delete_req("plain", "missing-key", None))
+            .await
+            .expect("missing key is idempotent");
+        assert_eq!(res.output.delete_marker, None);
     }
 
     fn list_req(bucket: &str, max_keys: Option<i32>) -> S3Request<ListObjectsInput> {
