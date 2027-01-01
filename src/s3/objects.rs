@@ -625,6 +625,7 @@ impl<B: Backend> TeleS3<B> {
         key: &str,
         version_id: Option<&str>,
     ) -> S3Result<crate::storage::ObjectRow> {
+        self.repo.get_bucket(bucket).await?;
         if let Some(vid) = version_id {
             let model = self.repo.get_object_version(bucket, key, vid).await?;
             if model.is_delete_marker {
@@ -1386,6 +1387,7 @@ impl<B: Backend> TeleS3<B> {
         key: &str,
         version_id: Option<&str>,
     ) -> S3Result<()> {
+        self.repo.get_bucket(bucket).await?;
         match version_id {
             Some(vid) => self.repo.get_object_version(bucket, key, vid).await?,
             None => self.repo.get_object(bucket, key).await?,
@@ -1452,6 +1454,7 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<GetObjectTaggingInput>,
     ) -> S3Result<S3Response<GetObjectTaggingOutput>> {
+        self.repo.get_bucket(&req.input.bucket).await?;
         let model = if let Some(vid) = req.input.version_id.as_deref() {
             self.repo
                 .get_object_version(&req.input.bucket, &req.input.key, vid)
@@ -1480,6 +1483,7 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<PutObjectTaggingInput>,
     ) -> S3Result<S3Response<PutObjectTaggingOutput>> {
+        self.repo.get_bucket(&req.input.bucket).await?;
         let vid = req.input.version_id.clone();
         self.repo
             .set_object_tags_versioned(
@@ -1500,6 +1504,7 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<DeleteObjectTaggingInput>,
     ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
+        self.repo.get_bucket(&req.input.bucket).await?;
         let vid = req.input.version_id.clone();
         self.repo
             .set_object_tags_versioned(
@@ -1909,6 +1914,42 @@ mod tests {
             },
             method: http::Method::HEAD,
             uri: format!("/{bucket}/{key}").parse().expect("uri"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::default(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    fn get_acl_req(bucket: &str, key: &str) -> S3Request<GetObjectAclInput> {
+        S3Request {
+            input: GetObjectAclInput {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            },
+            method: http::Method::GET,
+            uri: format!("/{bucket}/{key}?acl").parse().expect("uri"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::default(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    fn put_acl_req(bucket: &str, key: &str) -> S3Request<PutObjectAclInput> {
+        S3Request {
+            input: PutObjectAclInput {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            },
+            method: http::Method::PUT,
+            uri: format!("/{bucket}/{key}?acl").parse().expect("uri"),
             headers: http::HeaderMap::new(),
             extensions: http::Extensions::default(),
             credentials: None,
@@ -3270,6 +3311,83 @@ mod tests {
             .await
             .expect("an existing bucket must list");
         assert_eq!(res.output.contents.unwrap_or_default().len(), 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn object_actions_on_missing_bucket_return_no_such_bucket() {
+        let svc = test_service().await;
+
+        let err = svc
+            .get_object_inner(get_req("missing", "k", None))
+            .await
+            .expect_err("missing bucket get");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+        let err = svc
+            .head_object_inner(head_req("missing", "k", Some("v1".into())))
+            .await
+            .expect_err("missing bucket versioned head");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+        let err = svc
+            .get_object_tagging_inner(get_tagging_req("missing", "k", None))
+            .await
+            .expect_err("missing bucket get tagging");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+        let err = svc
+            .put_object_tagging_inner(put_tagging_req("missing", "k", None))
+            .await
+            .expect_err("missing bucket put tagging");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+        let err = svc
+            .delete_object_tagging_inner(delete_tagging_req("missing", "k", None))
+            .await
+            .expect_err("missing bucket delete tagging");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+        let err = svc
+            .get_object_acl_inner(get_acl_req("missing", "k"))
+            .await
+            .expect_err("missing bucket get acl");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+        let err = svc
+            .put_object_acl_inner(put_acl_req("missing", "k"))
+            .await
+            .expect_err("missing bucket put acl");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+        let err = svc
+            .delete_object_inner(delete_req("missing", "k", Some("v1".into())))
+            .await
+            .expect_err("missing bucket explicit delete");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        for err in [
+            svc.get_object_inner(get_req("b", "missing", None))
+                .await
+                .expect_err("missing key get"),
+            svc.head_object_inner(head_req("b", "missing", None))
+                .await
+                .expect_err("missing key head"),
+            svc.get_object_tagging_inner(get_tagging_req("b", "missing", None))
+                .await
+                .expect_err("missing key get tagging"),
+            svc.put_object_tagging_inner(put_tagging_req("b", "missing", None))
+                .await
+                .expect_err("missing key put tagging"),
+            svc.delete_object_tagging_inner(delete_tagging_req("b", "missing", None))
+                .await
+                .expect_err("missing key delete tagging"),
+            svc.get_object_acl_inner(get_acl_req("b", "missing"))
+                .await
+                .expect_err("missing key get acl"),
+            svc.put_object_acl_inner(put_acl_req("b", "missing"))
+                .await
+                .expect_err("missing key put acl"),
+        ] {
+            assert_eq!(*err.code(), S3ErrorCode::NoSuchKey);
+        }
     }
 
     #[tokio::test]
