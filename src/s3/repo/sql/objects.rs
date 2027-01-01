@@ -54,6 +54,22 @@ struct SqlObjectVersionRow {
     etag: Option<String>,
 }
 
+/// Return the delimiter position expression and group expression for the backend.
+pub(super) fn delimiter_position_expressions(
+    backend: sea_orm::DbBackend,
+) -> (&'static str, &'static str) {
+    match backend {
+        sea_orm::DbBackend::Postgres => (
+            "strpos(SUBSTR(?, ?), ?)",
+            "SUBSTR(?, 1, ? + strpos(SUBSTR(?, ?), ?))",
+        ),
+        _ => (
+            "INSTR(SUBSTR(?, ?), ?)",
+            "SUBSTR(?, 1, ? + INSTR(SUBSTR(?, ?), ?))",
+        ),
+    }
+}
+
 /// Match the keys under `prefix`. The comparison is case-sensitive and
 /// includes keys after the largest Unicode scalar value.
 fn prefix_matches(column: entity::object::Column, prefix: &str) -> sea_orm::sea_query::SimpleExpr {
@@ -768,7 +784,9 @@ impl Repository {
         prefix: Option<&str>,
         delimiter: Option<&str>,
         marker: Option<&str>,
+        backend: sea_orm::DbBackend,
     ) -> sea_orm::Select<entity::object::Entity> {
+        let (delimiter_position, group_position) = delimiter_position_expressions(backend);
         let mut query = entity::object::Entity::find()
             .filter(entity::object::Column::BucketId.eq(bucket))
             .filter(entity::object::Column::IsLatest.eq(true))
@@ -791,7 +809,7 @@ impl Repository {
                     Condition::any()
                         .add(
                             Expr::cust_with_exprs(
-                                "INSTR(SUBSTR(?, ?), ?)",
+                                delimiter_position,
                                 [
                                     entity::object::Column::Id.into_expr(),
                                     (prefix_len + 1).into(),
@@ -822,7 +840,7 @@ impl Repository {
                                             }))
                                             .add(
                                                 Expr::cust_with_exprs(
-                                                    "INSTR(SUBSTR(?, ?), ?)",
+                                                    delimiter_position,
                                                     [
                                                         entity::object::Column::Id.into_expr(),
                                                         (prefix_len + 1).into(),
@@ -833,7 +851,7 @@ impl Repository {
                                             ),
                                     )
                                     .add_group_by([Expr::cust_with_exprs(
-                                        "SUBSTR(?, 1, ? + INSTR(SUBSTR(?, ?), ?))",
+                                        group_position,
                                         [
                                             entity::object::Column::Id.into_expr(),
                                             prefix_len.into(),
@@ -870,6 +888,7 @@ impl Repository {
             prefix.as_deref(),
             delimiter.as_deref(),
             marker.as_deref(),
+            self.db.get_database_backend(),
         )
         .select_only()
         .columns(LIST_OBJECT_COLUMNS)

@@ -173,6 +173,7 @@ mod tests {
     use sea_orm::{DbBackend, Schema, sea_query::PostgresQueryBuilder};
 
     use super::entity;
+    use super::objects::delimiter_position_expressions;
     use super::query_prefix_len;
 
     /// Render the `CREATE TABLE` statement that schema sync sends to
@@ -189,6 +190,21 @@ mod tests {
 
     fn assert_has(sql: &str, needle: &str) {
         assert!(sql.contains(needle), "missing {needle:?} in:\n{sql}");
+    }
+
+    #[test]
+    fn delimiter_position_uses_the_backend_function() {
+        let (postgres_position, postgres_group) =
+            delimiter_position_expressions(DbBackend::Postgres);
+        assert_eq!(postgres_position, "strpos(SUBSTR(?, ?), ?)");
+        assert_eq!(postgres_group, "SUBSTR(?, 1, ? + strpos(SUBSTR(?, ?), ?))");
+
+        let (sqlite_position, sqlite_group) = delimiter_position_expressions(DbBackend::Sqlite);
+        assert_eq!(sqlite_position, "INSTR(SUBSTR(?, ?), ?)");
+        assert_eq!(sqlite_group, "SUBSTR(?, 1, ? + INSTR(SUBSTR(?, ?), ?))");
+
+        let (mysql_position, _) = delimiter_position_expressions(DbBackend::MySql);
+        assert_eq!(mysql_position, "INSTR(SUBSTR(?, ?), ?)");
     }
 
     #[test]
