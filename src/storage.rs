@@ -457,6 +457,38 @@ pub(crate) async fn lock_object_key(
     Ok(())
 }
 
+/// Serialize multipart state changes for one upload on PostgreSQL.
+///
+/// A plain PostgreSQL transaction does not prevent two writers from reading
+/// the same upload state and then updating or deleting it from a stale read.
+/// A transaction advisory lock makes later writers wait until the first
+/// commits. The lock key uses a separate namespace from [`lock_object_key`].
+/// Callers take this lock before an object key lock. SQLite already holds a
+/// database-wide write lock, so this function does nothing there.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) async fn lock_multipart_upload(
+    txn: &DatabaseTransaction,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+) -> Result<(), DbErr> {
+    #[cfg(feature = "postgres")]
+    if txn.get_database_backend() == DbBackend::Postgres {
+        let upload = format!("multipart:{bucket}/{key}/{upload_id}");
+        txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            [upload.into()],
+        ))
+        .await?;
+
+        return Ok(());
+    }
+
+    let _ = (txn, bucket, key, upload_id);
+    Ok(())
+}
+
 /// The process-level metadata store handle.
 ///
 /// The S3 repository and the Telegram session store share one handle. A redb

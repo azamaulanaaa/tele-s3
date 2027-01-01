@@ -33,6 +33,17 @@ fn prefix_matches(
 }
 
 impl Repository {
+    async fn lock_upload_state(
+        txn: &sea_orm::DatabaseTransaction,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+    ) -> S3Result<()> {
+        crate::storage::lock_multipart_upload(txn, bucket, key, upload_id)
+            .await
+            .map_err(S3Error::internal_error)
+    }
+
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn upsert_multipart_upload_state(
         &self,
@@ -48,35 +59,54 @@ impl Repository {
             content,
         } = update;
 
-        let active_model = entity::multipart_upload_state::ActiveModel {
-            bucket_id: Set(bucket),
-            object_id: Set(key),
-            upload_id: Set(upload_id),
-            content_type: Set(content_type),
-            user_metadata: Set(user_metadata),
-            tags: Set(Some(tags)),
-            content: Set(content),
-        };
-
-        entity::multipart_upload_state::Entity::insert(active_model)
-            .on_conflict(
-                OnConflict::columns([
-                    entity::multipart_upload_state::Column::BucketId,
-                    entity::multipart_upload_state::Column::ObjectId,
-                    entity::multipart_upload_state::Column::UploadId,
-                ])
-                .update_columns([
-                    entity::multipart_upload_state::Column::ContentType,
-                    entity::multipart_upload_state::Column::Tags,
-                    entity::multipart_upload_state::Column::Content,
-                ])
-                .to_owned(),
-            )
-            .exec(&self.db)
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
 
-        Ok(())
+        let result: S3Result<()> = async {
+            Self::lock_upload_state(&txn, &bucket, &key, &upload_id).await?;
+            let active_model = entity::multipart_upload_state::ActiveModel {
+                bucket_id: Set(bucket),
+                object_id: Set(key),
+                upload_id: Set(upload_id),
+                content_type: Set(content_type),
+                user_metadata: Set(user_metadata),
+                tags: Set(Some(tags)),
+                content: Set(content),
+            };
+
+            entity::multipart_upload_state::Entity::insert(active_model)
+                .on_conflict(
+                    OnConflict::columns([
+                        entity::multipart_upload_state::Column::BucketId,
+                        entity::multipart_upload_state::Column::ObjectId,
+                        entity::multipart_upload_state::Column::UploadId,
+                    ])
+                    .update_columns([
+                        entity::multipart_upload_state::Column::ContentType,
+                        entity::multipart_upload_state::Column::Tags,
+                        entity::multipart_upload_state::Column::Content,
+                    ])
+                    .to_owned(),
+                )
+                .exec(&txn)
+                .await
+                .map_err(S3Error::internal_error)?;
+
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                txn.commit().await.map_err(S3Error::internal_error)?;
+                Ok(())
+            }
+            Err(err) => {
+                txn.rollback().await.map_err(S3Error::internal_error)?;
+                Err(err)
+            }
+        }
     }
 
     /// Build the bounded page query for [`Self::list_multipart_uploads`].
@@ -206,16 +236,35 @@ impl Repository {
         key: &str,
         upload_id: &str,
     ) -> S3Result<Option<MultipartUploadRow>> {
-        let model = entity::multipart_upload_state::Entity::delete_by_id((
-            bucket.to_string(),
-            key.to_string(),
-            upload_id.to_string(),
-        ))
-        .exec_with_returning(&self.db)
-        .await
-        .map_err(S3Error::internal_error)?;
+        let txn = crate::storage::begin_write(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
 
-        Ok(model.map(Into::into))
+        let result: S3Result<Option<MultipartUploadRow>> = async {
+            Self::lock_upload_state(&txn, bucket, key, upload_id).await?;
+            let model = entity::multipart_upload_state::Entity::delete_by_id((
+                bucket.to_string(),
+                key.to_string(),
+                upload_id.to_string(),
+            ))
+            .exec_with_returning(&txn)
+            .await
+            .map_err(S3Error::internal_error)?;
+
+            Ok(model.map(Into::into))
+        }
+        .await;
+
+        match result {
+            Ok(model) => {
+                txn.commit().await.map_err(S3Error::internal_error)?;
+                Ok(model)
+            }
+            Err(err) => {
+                txn.rollback().await.map_err(S3Error::internal_error)?;
+                Err(err)
+            }
+        }
     }
 
     /// Delete one upload state and drop its blob references in one
@@ -236,6 +285,7 @@ impl Repository {
             .map_err(S3Error::internal_error)?;
 
         let result: S3Result<Option<Vec<String>>> = async {
+            Self::lock_upload_state(&txn, bucket, key, upload_id).await?;
             let model = entity::multipart_upload_state::Entity::find_by_id((
                 bucket.to_string(),
                 key.to_string(),
@@ -303,6 +353,7 @@ impl Repository {
             .map_err(S3Error::internal_error)?;
 
         let result: S3Result<(String, Vec<String>, bool)> = async {
+            Self::lock_upload_state(&txn, &bucket, &key, &upload_id).await?;
             let model = entity::multipart_upload_state::Entity::find_by_id((
                 bucket.clone(),
                 key.clone(),
@@ -321,14 +372,20 @@ impl Repository {
                 .cas_put_object_txn(&txn, bucket, key, data, condition)
                 .await?;
 
-            let deleted = entity::multipart_upload_state::Entity::delete_by_id((
-                model.bucket_id,
-                model.object_id,
-                model.upload_id,
-            ))
-            .exec(&txn)
-            .await
-            .map_err(S3Error::internal_error)?;
+            let deleted = entity::multipart_upload_state::Entity::delete_many()
+                .filter(
+                    entity::multipart_upload_state::Column::BucketId.eq(model.bucket_id.clone()),
+                )
+                .filter(
+                    entity::multipart_upload_state::Column::ObjectId.eq(model.object_id.clone()),
+                )
+                .filter(
+                    entity::multipart_upload_state::Column::UploadId.eq(model.upload_id.clone()),
+                )
+                .filter(entity::multipart_upload_state::Column::Content.eq(expected_content))
+                .exec(&txn)
+                .await
+                .map_err(S3Error::internal_error)?;
 
             if deleted.rows_affected != 1 {
                 return Err(S3Error::new(S3ErrorCode::InternalError));
@@ -375,6 +432,7 @@ impl Repository {
                 .map_err(S3Error::internal_error)?;
 
             let result: S3Result<Option<Vec<String>>> = async {
+                Self::lock_upload_state(&txn, bucket, key, upload_id).await?;
                 let model = entity::multipart_upload_state::Entity::find_by_id((
                     bucket.to_string(),
                     key.to_string(),
@@ -519,6 +577,7 @@ impl Repository {
                 .map_err(S3Error::internal_error)?;
 
             let result: S3Result<bool> = async {
+                Self::lock_upload_state(&txn, bucket, key, upload_id).await?;
                 let model = Self::find_multipart_upload_state(&txn, bucket, key, upload_id).await?;
 
                 let mut new_content = model.content.clone();

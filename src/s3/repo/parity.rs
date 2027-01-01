@@ -839,6 +839,84 @@ async fn complete_multipart_upload_releases_transaction_blob_ids() {
 }
 
 #[tokio::test]
+async fn multipart_stale_complete_keeps_current_state_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.register_new_blob("p1".into(), 1)
+            .await
+            .expect("register p1");
+        repo.register_new_blob("p2".into(), 1)
+            .await
+            .expect("register p2");
+        let stale_content = serde_json::json!({
+            "1": {"hash": "d", "metadata_items": [{"id": "p1", "offset": 0, "size": 1}]}
+        });
+        let current_content = serde_json::json!({
+            "1": {"hash": "d", "metadata_items": [{"id": "p2", "offset": 0, "size": 1}]}
+        });
+        repo.upsert_multipart_upload_state(MultipartUploadStateUpdate {
+            bucket: "b".into(),
+            key: "k".into(),
+            upload_id: "u1".into(),
+            content_type: None,
+            user_metadata: serde_json::json!({}),
+            tags: serde_json::json!([]),
+            content: current_content.clone(),
+        })
+        .await
+        .expect("create upload");
+
+        let mut data = write("e1");
+        data.content = content_for("p2");
+        let err = repo
+            .complete_multipart_upload(MultipartCompletion {
+                bucket: "b".into(),
+                key: "k".into(),
+                upload_id: "u1".into(),
+                expected_content: stale_content,
+                data,
+                condition: PutCondition::None,
+                release_ids: Vec::new(),
+            })
+            .await
+            .expect_err("a stale completion must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InternalError, "{name}");
+        let state = repo
+            .get_multipart_upload_state("b", "k", "u1")
+            .await
+            .expect("state survives");
+        assert_eq!(state.content, current_content, "{name}");
+
+        let released = repo
+            .delete_multipart_upload_state_releasing_blobs("b", "k", "u1", |content| {
+                let ids = content["1"]["metadata_items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                    .collect();
+                Ok(ids)
+            })
+            .await
+            .expect("abort upload")
+            .expect("upload state");
+        assert_eq!(released, ["p2"], "{name}");
+        assert_eq!(
+            repo.blob_ref_count("p1").await.expect("p1 refs"),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            repo.blob_ref_count("p2").await.expect("p2 refs"),
+            0,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn multipart_complete_and_abort_match_across_backends() {
     for (name, repo) in backends().await {
         repo.create_bucket("b".into(), None)
