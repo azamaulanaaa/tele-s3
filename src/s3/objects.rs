@@ -744,7 +744,8 @@ impl<B: Backend> TeleS3<B> {
             None
         };
 
-        let res = S3Response::new(GetObjectOutput {
+        let is_ranged = content_range.is_some();
+        let mut res = S3Response::new(GetObjectOutput {
             accept_ranges: Some("bytes".to_string()),
             content_type: model.content_type,
             content_length: Some(response_size(content_length)),
@@ -759,6 +760,11 @@ impl<B: Backend> TeleS3<B> {
             checksum_sha256: stored_checksums.sha256,
             version_id: response_version_id,
             ..Default::default()
+        });
+        res.status = Some(if is_ranged {
+            http::StatusCode::PARTIAL_CONTENT
+        } else {
+            http::StatusCode::OK
         });
 
         Ok(res)
@@ -862,11 +868,14 @@ impl<B: Backend> TeleS3<B> {
             None
         };
 
-        let res = S3Response::new(DeleteObjectOutput {
-            version_id: response_version_id,
-            delete_marker,
-            ..Default::default()
-        });
+        let res = S3Response::with_status(
+            DeleteObjectOutput {
+                version_id: response_version_id,
+                delete_marker,
+                ..Default::default()
+            },
+            http::StatusCode::NO_CONTENT,
+        );
 
         Ok(res)
     }
@@ -1484,7 +1493,10 @@ impl<B: Backend> TeleS3<B> {
                 serde_json::json!([]),
             )
             .await?;
-        Ok(S3Response::new(DeleteObjectTaggingOutput { version_id }))
+        Ok(S3Response::with_status(
+            DeleteObjectTaggingOutput { version_id },
+            http::StatusCode::NO_CONTENT,
+        ))
     }
 }
 
@@ -1728,6 +1740,7 @@ mod tests {
         });
 
         let res = svc.get_object_inner(req).await.expect("ranged get");
+        assert_eq!(res.status, Some(http::StatusCode::PARTIAL_CONTENT));
         assert_eq!(
             res.output.content_range.as_deref(),
             Some("bytes 2-5/10"),
@@ -1761,6 +1774,7 @@ mod tests {
             .get_object_inner(get_req("b", "k", None))
             .await
             .expect("full get");
+        assert_eq!(res.status, Some(http::StatusCode::OK));
         assert_eq!(
             res.output.content_range, None,
             "a GET without a Range has no content_range"
@@ -2273,6 +2287,7 @@ mod tests {
             .delete_object_inner(delete_req("b", "k", Some(marker_vid.clone())))
             .await
             .expect("delete marker version");
+        assert_eq!(res.status, Some(http::StatusCode::NO_CONTENT));
         assert_eq!(res.output.delete_marker, Some(true));
         assert_eq!(res.output.version_id.as_deref(), Some(marker_vid.as_str()));
         let restored = svc
@@ -2303,6 +2318,7 @@ mod tests {
             .delete_object_inner(delete_req("plain", "missing-key", None))
             .await
             .expect("missing key is idempotent");
+        assert_eq!(res.status, Some(http::StatusCode::NO_CONTENT));
         assert_eq!(res.output.delete_marker, None);
     }
 
@@ -2506,6 +2522,7 @@ mod tests {
             .await
             .expect("delete unversioned tags");
         assert_eq!(res.output.version_id, None);
+        assert_eq!(res.status, Some(http::StatusCode::NO_CONTENT));
 
         let mut invalid = put_tagging_req("plain", "k", None);
         invalid.input.tagging.tag_set = (0..11)
