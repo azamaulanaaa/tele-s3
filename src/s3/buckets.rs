@@ -170,16 +170,18 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<PutBucketVersioningInput>,
     ) -> S3Result<S3Response<PutBucketVersioningOutput>> {
-        let status = req.input.versioning_configuration.status.clone();
-        let status_str = status.map(|s| s.as_str().to_string());
-        if let Some(ref s) = status_str
-            && s != "Enabled"
-            && s != "Suspended"
-        {
+        let status = req
+            .input
+            .versioning_configuration
+            .status
+            .clone()
+            .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument))?;
+        let status_str = status.as_str().to_string();
+        if status_str != "Enabled" && status_str != "Suspended" {
             return Err(S3Error::new(S3ErrorCode::InvalidArgument));
         }
         self.repo
-            .put_bucket_versioning(&req.input.bucket, status_str)
+            .put_bucket_versioning(&req.input.bucket, Some(status_str))
             .await?;
         Ok(S3Response::new(PutBucketVersioningOutput::default()))
     }
@@ -192,6 +194,7 @@ mod tests {
     use crate::backend::Memory;
     use crate::s3::TeleS3;
     use crate::s3::repo::MultipartUploadStateUpdate;
+    use s3s::dto::VersioningConfiguration;
 
     fn create_req(bucket: &str) -> S3Request<CreateBucketInput> {
         S3Request {
@@ -213,6 +216,32 @@ mod tests {
     async fn test_service() -> TeleS3<Memory<1, 1>> {
         let store = crate::storage::MetadataStore::in_memory().expect("store");
         TeleS3::init(Memory::default(), store).await.expect("init")
+    }
+
+    fn put_versioning_req(
+        bucket: &str,
+        status: Option<BucketVersioningStatus>,
+    ) -> S3Request<PutBucketVersioningInput> {
+        let versioning_configuration = VersioningConfiguration {
+            mfa_delete: None,
+            status,
+        };
+        let mut builder = PutBucketVersioningInput::builder();
+        builder
+            .set_bucket(bucket.to_string())
+            .set_versioning_configuration(versioning_configuration);
+        let input = builder.build().expect("put versioning request");
+        S3Request {
+            input,
+            method: http::Method::PUT,
+            uri: format!("/{bucket}?versioning").parse().expect("uri"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::default(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
     }
 
     #[tokio::test]
@@ -245,6 +274,99 @@ mod tests {
             .await
             .expect_err("should fail");
         assert_eq!(*err.code(), S3ErrorCode::InvalidBucketName);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn missing_versioning_status_is_rejected_and_preserves_state() {
+        let svc = test_service().await;
+        svc.create_bucket_inner(create_req("versioned"))
+            .await
+            .expect("create bucket");
+        svc.put_bucket_versioning_inner(put_versioning_req(
+            "versioned",
+            Some(BucketVersioningStatus::from("Enabled".to_string())),
+        ))
+        .await
+        .expect("enable versioning");
+
+        let err = svc
+            .put_bucket_versioning_inner(put_versioning_req("versioned", None))
+            .await
+            .expect_err("a missing status must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+        assert_eq!(
+            svc.repo
+                .get_bucket_versioning("versioned")
+                .await
+                .expect("versioning status")
+                .as_deref(),
+            Some("Enabled")
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn invalid_versioning_status_is_rejected_and_preserves_state() {
+        let svc = test_service().await;
+        svc.create_bucket_inner(create_req("versioned"))
+            .await
+            .expect("create bucket");
+        svc.put_bucket_versioning_inner(put_versioning_req(
+            "versioned",
+            Some(BucketVersioningStatus::from("Enabled".to_string())),
+        ))
+        .await
+        .expect("enable versioning");
+
+        let err = svc
+            .put_bucket_versioning_inner(put_versioning_req(
+                "versioned",
+                Some(BucketVersioningStatus::from("Bogus".to_string())),
+            ))
+            .await
+            .expect_err("an invalid status must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+        assert_eq!(
+            svc.repo
+                .get_bucket_versioning("versioned")
+                .await
+                .expect("versioning status")
+                .as_deref(),
+            Some("Enabled")
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn enabled_and_suspended_versioning_statuses_are_accepted() {
+        let svc = test_service().await;
+        svc.create_bucket_inner(create_req("versioned"))
+            .await
+            .expect("create bucket");
+
+        for (status, expected) in [
+            (
+                BucketVersioningStatus::from("Enabled".to_string()),
+                "Enabled",
+            ),
+            (
+                BucketVersioningStatus::from("Suspended".to_string()),
+                "Suspended",
+            ),
+        ] {
+            svc.put_bucket_versioning_inner(put_versioning_req("versioned", Some(status)))
+                .await
+                .expect("valid status must succeed");
+            assert_eq!(
+                svc.repo
+                    .get_bucket_versioning("versioned")
+                    .await
+                    .expect("versioning status")
+                    .as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[tokio::test]
