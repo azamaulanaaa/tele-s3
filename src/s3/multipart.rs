@@ -277,7 +277,7 @@ impl<B: Backend> TeleS3<B> {
 
         // The part row now owns the new blob. Remove any blob the replaced
         // part was the last holder of.
-        self.cleanup_released_blobs(replaced).await?;
+        self.cleanup_committed_blobs(replaced, "upload_part").await;
         let res = S3Response::new(UploadPartOutput {
             e_tag: Some(ETag::Strong(multipart_upload_part.hash)),
             // Echo verified checksums back so SDKs can confirm the part
@@ -450,11 +450,10 @@ impl<B: Backend> TeleS3<B> {
             .await?;
 
         // The bookkeeping is final. Remove the backend bytes of blobs whose
-        // count reached zero; a backend failure leaves their rows for a
-        // later retry.
-        if !released.is_empty() {
-            self.cleanup_released_blobs(released).await?;
-        }
+        // count reached zero. A cleanup failure leaves their rows for a later
+        // retry.
+        self.cleanup_committed_blobs(released, "complete_multipart_upload")
+            .await;
 
         let response_version_id = if versioned { Some(version_id) } else { None };
 
@@ -505,7 +504,8 @@ impl<B: Backend> TeleS3<B> {
 
         // Released parts may be shared with other objects; only
         // unreferenced blobs are removed from the backend.
-        self.cleanup_released_blobs(released).await?;
+        self.cleanup_committed_blobs(released, "abort_multipart_upload")
+            .await;
 
         Ok(S3Response::new(AbortMultipartUploadOutput::default()))
     }
@@ -829,7 +829,8 @@ impl<B: Backend> TeleS3<B> {
         };
         // The part row now owns the new references. Remove any blob the
         // replaced part was the last holder of.
-        self.cleanup_released_blobs(replaced).await?;
+        self.cleanup_committed_blobs(replaced, "upload_part_copy")
+            .await;
 
         let res = S3Response::new(UploadPartCopyOutput {
             copy_part_result: Some(CopyPartResult {
@@ -847,10 +848,90 @@ impl<B: Backend> TeleS3<B> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, missing_docs)]
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
-    use crate::backend::{Memory, ReadOutcome};
+    use crate::backend::{BackendError, BoxedAsyncReader, Memory, ReadOutcome, ReclaimOutcome};
     use crate::s3::TeleS3;
     use crate::storage::{BlobRow, Fault, MetadataStore, PublishIntentRow};
+
+    struct FailingDelete {
+        inner: Memory<2, 1>,
+        fail_delete: AtomicBool,
+    }
+
+    impl FailingDelete {
+        fn new() -> Self {
+            Self {
+                inner: Memory::default(),
+                fail_delete: AtomicBool::new(false),
+            }
+        }
+
+        fn fail_deletes(&self, fail: bool) {
+            self.fail_delete.store(fail, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for FailingDelete {
+        async fn write(
+            &self,
+            publish_id: String,
+            size: u64,
+            reader: BoxedAsyncReader,
+        ) -> Result<String, BackendError> {
+            self.inner.write(publish_id, size, reader).await
+        }
+
+        async fn read(
+            &self,
+            key: String,
+            offset: u64,
+            limit: Option<u64>,
+        ) -> Result<ReadOutcome, BackendError> {
+            self.inner.read(key, offset, limit).await
+        }
+
+        async fn delete(&self, key: String) -> Result<(), BackendError> {
+            if self.fail_delete.load(Ordering::SeqCst) {
+                return Err(BackendError::Other("delete refused".into()));
+            }
+            self.inner.delete(key).await
+        }
+
+        async fn reclaim_publish(
+            &self,
+            publish_id: String,
+        ) -> Result<ReclaimOutcome, BackendError> {
+            self.inner.reclaim_publish(publish_id).await
+        }
+    }
+
+    async fn failing_service_with_upload() -> (TeleS3<FailingDelete>, String) {
+        let store = MetadataStore::in_memory().expect("store");
+        let svc = TeleS3::init(FailingDelete::new(), store)
+            .await
+            .expect("init");
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        let upload_id = "u1".to_string();
+        svc.repo
+            .upsert_multipart_upload_state(MultipartUploadStateUpdate {
+                bucket: "b".into(),
+                key: "k".into(),
+                upload_id: upload_id.clone(),
+                content_type: None,
+                user_metadata: serde_json::json!({}),
+                tags: serde_json::json!([]),
+                content: serde_json::json!({}),
+            })
+            .await
+            .expect("create upload state");
+        (svc, upload_id)
+    }
 
     async fn test_service_with_upload() -> (TeleS3<Memory<2, 1>>, String) {
         let store = MetadataStore::in_memory().expect("store");
@@ -1743,6 +1824,186 @@ mod tests {
         assert!(
             intents(&svc).await.is_empty(),
             "the released part settles its publish, so no intent must remain"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn a_committed_part_overwrite_succeeds_when_cleanup_fails() {
+        let (svc, upload_id) = failing_service_with_upload().await;
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("first part");
+        let first_blob = upload_blob_ids(
+            &svc.repo
+                .get_multipart_upload_state("b", "k", &upload_id)
+                .await
+                .expect("state")
+                .content,
+        )
+        .into_iter()
+        .next()
+        .expect("first blob");
+
+        svc.backend.fail_deletes(true);
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("a committed part upload must succeed despite cleanup failure");
+        assert!(svc.has_pending_blob_cleanup());
+
+        let state = svc
+            .repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("state");
+        let second_blob = upload_blob_ids(&state.content)
+            .into_iter()
+            .next()
+            .expect("second blob");
+        assert_ne!(first_blob, second_blob);
+        assert_eq!(
+            svc.repo
+                .blob_ref_count(&first_blob)
+                .await
+                .expect("first refs"),
+            0,
+            "the replaced blob row must stay for retry"
+        );
+        assert_eq!(
+            svc.repo
+                .blob_ref_count(&second_blob)
+                .await
+                .expect("second refs"),
+            1
+        );
+
+        svc.backend.fail_deletes(false);
+        assert_eq!(
+            svc.reconcile_orphan_blobs().await.expect("retry cleanup"),
+            1
+        );
+        assert_eq!(
+            blob_rows(&svc)
+                .await
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [second_blob]
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn a_committed_abort_succeeds_when_cleanup_fails() {
+        let (svc, upload_id) = failing_service_with_upload().await;
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("upload part");
+        let blob_id = upload_blob_ids(
+            &svc.repo
+                .get_multipart_upload_state("b", "k", &upload_id)
+                .await
+                .expect("state")
+                .content,
+        )
+        .into_iter()
+        .next()
+        .expect("blob id");
+
+        svc.backend.fail_deletes(true);
+        svc.abort_multipart_upload_inner(abort_upload_req(&upload_id))
+            .await
+            .expect("a committed abort must succeed despite cleanup failure");
+        assert!(svc.has_pending_blob_cleanup());
+        assert_eq!(svc.repo.blob_ref_count(&blob_id).await.expect("refs"), 0);
+        assert_eq!(
+            blob_rows(&svc)
+                .await
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&blob_id)
+        );
+
+        svc.backend.fail_deletes(false);
+        assert_eq!(
+            svc.reconcile_orphan_blobs().await.expect("retry cleanup"),
+            1
+        );
+        assert!(blob_rows(&svc).await.is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn a_committed_complete_succeeds_when_cleanup_fails() {
+        let (svc, upload_id) = failing_service_with_upload().await;
+        let old_blob = "old-object-blob".to_string();
+        svc.repo
+            .register_new_blob(old_blob.clone(), 1)
+            .await
+            .expect("register old blob");
+        svc.repo
+            .cas_put_object(
+                "b".into(),
+                "k".into(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("old-etag".into()),
+                    content: serde_json::json!({
+                        "item": [{"id": old_blob.clone(), "offset": 0, "size": 1}]
+                    }),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::super::repo::PutCondition::None,
+            )
+            .await
+            .expect("seed old object");
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("upload part");
+        let new_blob = upload_blob_ids(
+            &svc.repo
+                .get_multipart_upload_state("b", "k", &upload_id)
+                .await
+                .expect("state")
+                .content,
+        )
+        .into_iter()
+        .next()
+        .expect("part blob");
+
+        svc.backend.fail_deletes(true);
+        svc.complete_multipart_upload_inner(complete_upload_req(&upload_id))
+            .await
+            .expect("a committed completion must succeed despite cleanup failure");
+        assert!(svc.has_pending_blob_cleanup());
+        let object = svc
+            .repo
+            .get_object("b", "k")
+            .await
+            .expect("completed object");
+        let metadata: Metadata = serde_json::from_value(object.content).expect("object metadata");
+        assert_eq!(metadata.item[0].id, new_blob);
+        assert_eq!(
+            svc.repo.blob_ref_count(&old_blob).await.expect("old refs"),
+            0
+        );
+
+        svc.backend.fail_deletes(false);
+        assert_eq!(
+            svc.reconcile_orphan_blobs().await.expect("retry cleanup"),
+            1
+        );
+        assert_eq!(
+            blob_rows(&svc)
+                .await
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [new_blob]
         );
     }
 }

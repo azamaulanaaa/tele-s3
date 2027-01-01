@@ -162,6 +162,44 @@ impl<B: Backend> TeleS3<B> {
         self.cleanup_claimed_blob_rows(candidates).await
     }
 
+    /// Release and clean up blobs for a committed mutation.
+    ///
+    /// A cleanup failure does not fail the committed request. The function
+    /// logs the error and marks pending blob cleanup for a later pass.
+    async fn release_committed_blobs(&self, ids: Vec<String>, operation: &'static str) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Err(err) = self.release_blobs(ids).await {
+            self.mark_blob_cleanup_pending();
+            tracing::warn!(
+                operation = operation,
+                error.type = "blob_cleanup",
+                error.message = %err,
+                "post-commit blob cleanup failed. The reconciler will retry it"
+            );
+        }
+    }
+
+    /// Clean up already-released blobs for a committed mutation.
+    ///
+    /// A cleanup failure does not fail the committed request. The function
+    /// logs the error and marks pending blob cleanup for a later pass.
+    async fn cleanup_committed_blobs(&self, ids: Vec<String>, operation: &'static str) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Err(err) = self.cleanup_released_blobs(ids).await {
+            self.mark_blob_cleanup_pending();
+            tracing::warn!(
+                operation = operation,
+                error.type = "blob_cleanup",
+                error.message = %err,
+                "post-commit blob cleanup failed. The reconciler will retry it"
+            );
+        }
+    }
+
     /// Clean up blobs that a metadata transaction already decremented to zero.
     ///
     /// This path never decrements a reference. An id that is positive again is

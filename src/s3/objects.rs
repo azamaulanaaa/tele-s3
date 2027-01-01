@@ -418,9 +418,7 @@ impl<B: Backend> TeleS3<B> {
             }
         };
 
-        if !released.is_empty() {
-            self.release_blobs(released).await?;
-        }
+        self.release_committed_blobs(released, "put_object").await;
 
         let stored_checksums = ExpectedChecksums::from_json(&checksums);
 
@@ -553,9 +551,7 @@ impl<B: Backend> TeleS3<B> {
             destination_committed = true;
             let destination_last_modified = chrono::Local::now().to_utc();
 
-            if !released.is_empty() {
-                self.release_blobs(released).await?;
-            }
+            self.release_committed_blobs(released, "copy_object").await;
 
             let response_version_id = if versioned { Some(version_id) } else { None };
 
@@ -3353,7 +3349,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::expect_used)]
-    async fn a_committed_copy_keeps_source_refs_when_old_cleanup_fails() {
+    async fn a_committed_copy_succeeds_when_old_cleanup_fails() {
         let svc = spacious_service().await;
         let source_blob = "copy-source-blob".to_string();
         let old_blob = "copy-old-dest-blob".to_string();
@@ -3409,14 +3405,12 @@ mod tests {
             .expect("seed the old destination object");
 
         svc.repo.redb_store().set_fault(Fault::BlobRelease, true);
-        let err = svc
-            .copy_object_inner(copy_req("b", "dst", "src"))
+        svc.copy_object_inner(copy_req("b", "dst", "src"))
             .await
-            .expect_err("failed old-destination cleanup must fail the copy");
-        let source = err.source().expect("cleanup failure source");
+            .expect("a committed copy must succeed despite old cleanup failure");
         assert!(
-            !source.to_string().contains(" after "),
-            "committed copy must not run compensation cleanup: {source}"
+            svc.has_pending_blob_cleanup(),
+            "the failed cleanup must mark pending cleanup"
         );
         assert_eq!(
             svc.repo
@@ -3438,6 +3432,40 @@ mod tests {
         let metadata: Metadata =
             serde_json::from_value(destination.content).expect("destination metadata");
         assert_eq!(metadata.item[0].id, source_blob);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn a_committed_put_succeeds_when_old_cleanup_fails() {
+        let svc = spacious_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.put_object_inner(put_body_req("b", "k", Some(3), b"old".to_vec()))
+            .await
+            .expect("first put");
+        let old_blob = object_blob_id(&svc, "k").await;
+
+        svc.repo.redb_store().set_fault(Fault::BlobRelease, true);
+        svc.put_object_inner(put_body_req("b", "k", Some(3), b"new".to_vec()))
+            .await
+            .expect("a committed put must succeed despite old cleanup failure");
+        assert!(
+            svc.has_pending_blob_cleanup(),
+            "the failed cleanup must mark pending cleanup"
+        );
+        let new_blob = object_blob_id(&svc, "k").await;
+        assert_ne!(new_blob, old_blob);
+        assert_eq!(
+            svc.repo.blob_ref_count(&new_blob).await.expect("new refs"),
+            1
+        );
+        assert_eq!(
+            svc.repo.blob_ref_count(&old_blob).await.expect("old refs"),
+            1,
+            "failed old-object cleanup must keep its reference for retry"
+        );
     }
 
     #[tokio::test]
