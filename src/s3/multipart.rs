@@ -38,7 +38,19 @@ const MIN_MULTIPART_PART_SIZE: u64 = 5 * 1024 * 1024;
 /// The largest part number S3 accepts.
 const MAX_PART_NUMBER: i32 = 10_000;
 
+/// The default and maximum number of parts in one `ListParts` page.
+const MAX_PARTS: i32 = 1000;
+
 type PartHashAndChecksums = (String, u32, u32, Vec<u8>, Vec<u8>);
+
+fn checked_max_parts(max_parts: Option<i32>) -> S3Result<usize> {
+    let raw = max_parts.unwrap_or(MAX_PARTS);
+    if raw < 0 {
+        return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+    }
+    let capped = raw.min(MAX_PARTS);
+    usize::try_from(capped).map_err(|_| S3Error::new(S3ErrorCode::InvalidArgument))
+}
 
 /// Reject a part number outside the S3 range.
 fn validate_part_number(part_number: i32) -> S3Result<()> {
@@ -833,18 +845,19 @@ impl<B: Backend> TeleS3<B> {
             })
             .collect();
 
+        let max_parts = checked_max_parts(req.input.max_parts)?;
         let mut is_truncated = false;
         let mut next_part_number_marker: Option<i32> = None;
 
-        if let Some(max_parts) = req.input.max_parts {
-            let max_parts = usize::try_from(max_parts)
-                .map_err(|_| S3Error::new(S3ErrorCode::InvalidArgument))?;
-            if parts.len() > max_parts {
-                parts.truncate(max_parts);
-                next_part_number_marker = parts.last().and_then(|p| p.part_number);
-                is_truncated = true;
-            }
+        if max_parts == 0 {
+            parts.clear();
+        } else if parts.len() > max_parts {
+            parts.truncate(max_parts);
+            next_part_number_marker = parts.last().and_then(|p| p.part_number);
+            is_truncated = true;
         }
+        let max_parts_value =
+            i32::try_from(max_parts).map_err(|_| S3Error::new(S3ErrorCode::InvalidArgument))?;
 
         let res = S3Response::new(ListPartsOutput {
             bucket: Some(req.input.bucket),
@@ -852,7 +865,7 @@ impl<B: Backend> TeleS3<B> {
             upload_id: Some(req.input.upload_id),
             parts: Some(parts),
             is_truncated: Some(is_truncated),
-            max_parts: req.input.max_parts,
+            max_parts: Some(max_parts_value),
             part_number_marker: req.input.part_number_marker,
             next_part_number_marker,
             checksum_algorithm: checksum_algorithm.map(ChecksumAlgorithm::from),
@@ -2098,6 +2111,75 @@ mod tests {
             .await
             .expect_err("negative max-parts must be rejected");
         assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn list_parts_defaults_and_caps_max_parts() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        let mut content = serde_json::Map::new();
+        for number in 1..=1001 {
+            content.insert(
+                number.to_string(),
+                serde_json::json!({
+                    "hash": format!("{number:032x}"),
+                    "metadata_items": [],
+                    "checksums": {}
+                }),
+            );
+        }
+        svc.repo
+            .upsert_multipart_upload_state(MultipartUploadStateUpdate {
+                bucket: "b".into(),
+                key: "k".into(),
+                upload_id: upload_id.clone(),
+                content_type: None,
+                user_metadata: serde_json::json!({}),
+                tags: serde_json::json!([]),
+                checksum_algorithm: None,
+                checksum_type: None,
+                content: serde_json::Value::Object(content),
+            })
+            .await
+            .expect("overwrite upload content");
+
+        let res = svc
+            .list_parts_inner(list_parts_req(&upload_id, None))
+            .await
+            .expect("default list parts");
+        let parts = res.output.parts.expect("parts");
+        assert_eq!(parts.len(), 1000);
+        assert_eq!(parts[0].part_number, Some(1));
+        assert_eq!(parts[999].part_number, Some(1000));
+        assert_eq!(res.output.max_parts, Some(1000));
+        assert_eq!(res.output.is_truncated, Some(true));
+        assert_eq!(res.output.next_part_number_marker, Some(1000));
+
+        let res = svc
+            .list_parts_inner(list_parts_req(&upload_id, Some(5000)))
+            .await
+            .expect("capped list parts");
+        assert_eq!(res.output.max_parts, Some(1000));
+        assert_eq!(res.output.parts.expect("parts").len(), 1000);
+
+        let res = svc
+            .list_parts_inner(list_parts_req(&upload_id, Some(0)))
+            .await
+            .expect("zero max parts");
+        assert_eq!(res.output.parts.expect("parts").len(), 0);
+        assert_eq!(res.output.is_truncated, Some(false));
+        assert_eq!(res.output.next_part_number_marker, None);
+        assert_eq!(res.output.max_parts, Some(0));
+
+        let res = svc
+            .list_parts_inner(list_parts_req(&upload_id, Some(1)))
+            .await
+            .expect("boundary list parts");
+        let parts = res.output.parts.expect("parts");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].part_number, Some(1));
+        assert_eq!(res.output.is_truncated, Some(true));
+        assert_eq!(res.output.next_part_number_marker, Some(1));
     }
 
     #[tokio::test]
