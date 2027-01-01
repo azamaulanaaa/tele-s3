@@ -20,8 +20,8 @@ use tracing::instrument;
 
 use super::TeleS3;
 use super::helpers::{
-    ExpectedChecksums, StreamingBlobExt, build_put_condition, chrono_to_timestamp,
-    metadata_to_json, tagging_header_to_json, verify_checksums,
+    ExpectedChecksums, StreamingBlobExt, build_put_condition, check_copy_source_conditions,
+    chrono_to_timestamp, metadata_to_json, tagging_header_to_json, verify_checksums,
 };
 use super::objects::{checked_content_length, read_outcome_to_reader, response_size};
 use super::repo::{MultipartCompletion, MultipartUploadStateUpdate, ObjectWrite};
@@ -952,6 +952,7 @@ impl<B: Backend> TeleS3<B> {
             }
         };
 
+        self.repo.get_bucket(src_bucket).await?;
         let model = if let Some(vid) = src_version_id {
             self.repo
                 .get_object_version(src_bucket, src_key, vid)
@@ -960,11 +961,17 @@ impl<B: Backend> TeleS3<B> {
             self.repo.get_object(src_bucket, src_key).await?
         };
 
-        // A versioned source may address a delete marker; there are no
-        // bytes to copy from it.
+        // A source delete marker has no bytes to copy.
         if model.is_delete_marker {
-            return Err(S3Error::new(S3ErrorCode::NoSuchKey));
+            return Err(S3Error::new(S3ErrorCode::InvalidRequest));
         }
+        check_copy_source_conditions(
+            &model,
+            req.input.copy_source_if_match.as_ref(),
+            req.input.copy_source_if_none_match.as_ref(),
+            req.input.copy_source_if_modified_since.as_ref(),
+            req.input.copy_source_if_unmodified_since.as_ref(),
+        )?;
 
         let metadata: Metadata =
             serde_json::from_value(model.content).map_err(S3Error::internal_error)?;
@@ -2735,5 +2742,177 @@ mod tests {
                 .collect::<Vec<_>>(),
             [new_blob]
         );
+    }
+
+    async fn seed_copy_source(svc: &TeleS3<Memory<2, 1>>) {
+        svc.repo
+            .create_bucket("src".into(), None)
+            .await
+            .expect("create source bucket");
+        let blob_id = new_publish_id();
+        let reader: BoxedAsyncReader = Box::pin(futures::io::Cursor::new(b"x".to_vec()));
+        svc.backend
+            .write(blob_id.clone(), 1, reader)
+            .await
+            .expect("write source blob");
+        svc.repo
+            .register_new_blob(blob_id.clone(), 1)
+            .await
+            .expect("register source blob");
+        svc.repo
+            .cas_put_object(
+                "src".into(),
+                "obj".into(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("etag-src".into()),
+                    content: serde_json::json!({
+                        "item": [{"id": blob_id, "offset": 0, "size": 1}]
+                    }),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::super::repo::PutCondition::None,
+            )
+            .await
+            .expect("seed source object");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn upload_part_copy_checks_source_conditions() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        seed_copy_source(&svc).await;
+        let source = || CopySource::Bucket {
+            bucket: "src".into(),
+            key: "obj".into(),
+            version_id: None,
+        };
+        let source_row = svc.repo.get_object("src", "obj").await.expect("source");
+        let before = chrono_to_timestamp(source_row.last_modified - chrono::Duration::seconds(1));
+        let after = chrono_to_timestamp(source_row.last_modified + chrono::Duration::seconds(1));
+        let matching = s3s::dto::ETagCondition::ETag(ETag::Strong("etag-src".into()));
+        let other = s3s::dto::ETagCondition::ETag(ETag::Strong("other".into()));
+
+        let mut mismatched = upload_part_copy_req(&upload_id, 1, source());
+        mismatched.input.copy_source_if_match = Some(other.clone());
+        let err = svc
+            .upload_part_copy_inner(mismatched)
+            .await
+            .expect_err("If-Match mismatch must fail");
+        assert_eq!(*err.code(), S3ErrorCode::PreconditionFailed);
+
+        let mut none_match = upload_part_copy_req(&upload_id, 1, source());
+        none_match.input.copy_source_if_none_match = Some(matching.clone());
+        let err = svc
+            .upload_part_copy_inner(none_match)
+            .await
+            .expect_err("If-None-Match match must fail");
+        assert_eq!(*err.code(), S3ErrorCode::PreconditionFailed);
+
+        let mut unmodified = upload_part_copy_req(&upload_id, 1, source());
+        unmodified.input.copy_source_if_unmodified_since = Some(before.clone());
+        let err = svc
+            .upload_part_copy_inner(unmodified)
+            .await
+            .expect_err("If-Unmodified-Since before source must fail");
+        assert_eq!(*err.code(), S3ErrorCode::PreconditionFailed);
+
+        let mut modified = upload_part_copy_req(&upload_id, 1, source());
+        modified.input.copy_source_if_modified_since = Some(after.clone());
+        let err = svc
+            .upload_part_copy_inner(modified)
+            .await
+            .expect_err("If-Modified-Since after source must fail");
+        assert_eq!(*err.code(), S3ErrorCode::PreconditionFailed);
+
+        let state = svc
+            .repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("state unchanged");
+        assert_eq!(state.content, serde_json::json!({}));
+
+        let mut passing = upload_part_copy_req(&upload_id, 1, source());
+        passing.input.copy_source_if_match = Some(matching);
+        passing.input.copy_source_if_modified_since = Some(before);
+        passing.input.copy_source_if_unmodified_since = Some(after);
+        let res = svc
+            .upload_part_copy_inner(passing)
+            .await
+            .expect("matching source conditions must copy");
+        assert!(res.output.copy_part_result.is_some());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn upload_part_copy_reports_source_bucket_marker_and_missing_errors() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        let missing_bucket = CopySource::Bucket {
+            bucket: "missing".into(),
+            key: "obj".into(),
+            version_id: None,
+        };
+        let err = svc
+            .upload_part_copy_inner(upload_part_copy_req(&upload_id, 1, missing_bucket))
+            .await
+            .expect_err("missing source bucket must fail");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+
+        svc.repo
+            .create_bucket("marked".into(), None)
+            .await
+            .expect("create marked bucket");
+        svc.repo
+            .put_bucket_versioning("marked", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        svc.repo
+            .cas_put_object(
+                "marked".into(),
+                "obj".into(),
+                ObjectWrite {
+                    size: 0,
+                    content_type: None,
+                    etag: Some("e1".into()),
+                    content: serde_json::json!({"item": []}),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::super::repo::PutCondition::None,
+            )
+            .await
+            .expect("put marked object");
+        let (marker, is_marker) = svc
+            .repo
+            .delete_object_versioned("marked", "obj", None)
+            .await
+            .expect("create marker");
+        assert!(is_marker);
+        let marker = marker.expect("marker row");
+        let marker_source = CopySource::Bucket {
+            bucket: "marked".into(),
+            key: "obj".into(),
+            version_id: Some(marker.version_id.into()),
+        };
+        let err = svc
+            .upload_part_copy_inner(upload_part_copy_req(&upload_id, 1, marker_source))
+            .await
+            .expect_err("delete marker source must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidRequest);
+
+        let missing_key = CopySource::Bucket {
+            bucket: "marked".into(),
+            key: "missing".into(),
+            version_id: None,
+        };
+        let err = svc
+            .upload_part_copy_inner(upload_part_copy_req(&upload_id, 1, missing_key))
+            .await
+            .expect_err("missing source key must fail");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchKey);
     }
 }

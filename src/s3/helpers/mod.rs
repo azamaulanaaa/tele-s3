@@ -18,7 +18,7 @@ mod timestamp;
 pub(crate) use acl::{canned_owner, full_control_grant};
 pub(crate) use bucket_name::validate_bucket_name;
 pub(crate) use checksums::{ExpectedChecksums, verify_checksums};
-pub(crate) use conditional_get::check_conditional_get;
+pub(crate) use conditional_get::{check_conditional_get, check_copy_source_conditions};
 pub(crate) use metadata::{json_to_metadata, metadata_to_json};
 pub(crate) use preconditions::{build_put_condition, delete_marker_error};
 pub(crate) use streaming_blob::StreamingBlobExt;
