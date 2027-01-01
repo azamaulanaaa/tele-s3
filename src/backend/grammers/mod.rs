@@ -846,15 +846,45 @@ fn clear_flood_deadline(
 ///
 /// `now` is the moment the answer arrives. Production passes [`Instant::now`].
 /// A test passes a fixed instant. The test then knows the exact deadline.
+/// The guard keeps only the later deadline, so a shorter answer cannot
+/// shorten an active wait.
 fn set_flood_deadline(
     guard: &Mutex<Option<Instant>>,
     now: Instant,
     duration: Duration,
 ) -> Result<(), BackendError> {
+    let deadline = now + duration;
     let mut guard = guard.lock().map_err(|_| poisoned_flood_guard())?;
-    *guard = Some(now + duration);
+    match *guard {
+        Some(current) if current >= deadline => {}
+        _ => *guard = Some(deadline),
+    }
 
     Ok(())
+}
+
+/// Wait until the shared flood deadline has passed or been cleared.
+///
+/// After each sleep, the loop clears only the deadline it slept through.
+/// Another task may extend the deadline during the sleep. The next loop
+/// iteration then waits for the remaining extension.
+async fn wait_out_flood<F, Fut>(
+    guard: &Mutex<Option<Instant>>,
+    mut sleep: F,
+) -> Result<(), BackendError>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    loop {
+        let wait = flood_wait_remaining(guard, Instant::now())?;
+        let Some((until, duration)) = wait else {
+            return Ok(());
+        };
+
+        sleep(duration).await;
+        clear_flood_deadline(guard, until)?;
+    }
 }
 
 /// Read the wait that the guard still holds at `now`.
@@ -1128,18 +1158,14 @@ impl Grammers {
     /// Sleep off the remaining rate-limit window, if one is still in force.
     ///
     /// `operation` is the operation about to go out. It is the one that has to
-    /// sit through whatever window another request opened.
+    /// sit through whatever window another request opened. The wait repeats
+    /// when another task extends the deadline during the sleep.
     async fn check_flood_wait(&self, operation: &str) -> Result<(), BackendError> {
-        let wait = flood_wait_remaining(&self.flood_guard, Instant::now())?;
-
-        if let Some((until, duration)) = wait {
-            self.sleep_off_flood(operation, &self.peer_name(), duration)
-                .await;
-
-            clear_flood_deadline(&self.flood_guard, until)?;
-        }
-
-        Ok(())
+        let peer = self.peer_name();
+        wait_out_flood(&self.flood_guard, |duration| {
+            self.sleep_off_flood(operation, &peer, duration)
+        })
+        .await
     }
 
     /// Turn a server error into a retry decision.
@@ -2056,6 +2082,84 @@ mod tests {
             *guard.lock().expect("the guard is not poisoned"),
             None,
             "the guard clears after the newer deadline"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_shorter_flood_wait_does_not_shorten_the_deadline() {
+        let guard = Mutex::new(None);
+        let start = Instant::now();
+        set_flood_deadline(&guard, start, Duration::from_secs(30)).expect("set first deadline");
+        let later = start + Duration::from_secs(30);
+
+        set_flood_deadline(
+            &guard,
+            start + Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .expect("set shorter deadline");
+
+        assert_eq!(
+            *guard.lock().expect("not poisoned"),
+            Some(later),
+            "a shorter wait must not replace the later deadline"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_longer_flood_wait_extends_the_deadline() {
+        let guard = Mutex::new(None);
+        let start = Instant::now();
+        set_flood_deadline(&guard, start, Duration::from_secs(5)).expect("set first deadline");
+        let second = start + Duration::from_secs(2);
+        set_flood_deadline(&guard, second, Duration::from_secs(30)).expect("set longer deadline");
+
+        assert_eq!(
+            *guard.lock().expect("not poisoned"),
+            Some(second + Duration::from_secs(30)),
+            "a longer wait must extend the deadline"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn flood_wait_loop_sleeps_through_an_extension_and_returns() {
+        let guard = Arc::new(Mutex::new(None));
+        let start = Instant::now();
+        let first_wait = Duration::from_secs(600);
+        set_flood_deadline(&guard, start, first_wait).expect("set first deadline");
+        let first_deadline = start + first_wait;
+        let sleeps = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&sleeps);
+        let guard_for_sleep = Arc::clone(&guard);
+
+        wait_out_flood(&guard, move |duration| {
+            recorded.lock().expect("not poisoned").push(duration);
+            let first_sleep = recorded.lock().expect("not poisoned").len() == 1;
+            let guard = Arc::clone(&guard_for_sleep);
+            async move {
+                if first_sleep {
+                    set_flood_deadline(&guard, first_deadline, first_wait)
+                        .expect("extend deadline");
+                }
+            }
+        })
+        .await
+        .expect("flood wait completes");
+
+        let sleeps = sleeps.lock().expect("not poisoned");
+        assert_eq!(sleeps.len(), 2, "the extended deadline needs a second wait");
+        assert!(sleeps[0] <= first_wait);
+        assert!(
+            sleeps[1] > first_wait,
+            "the second wait covers the extension"
+        );
+        assert_eq!(
+            *guard.lock().expect("not poisoned"),
+            None,
+            "the final deadline clears after the extended wait"
         );
     }
 
