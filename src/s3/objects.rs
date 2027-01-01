@@ -903,24 +903,37 @@ impl<B: Backend> TeleS3<B> {
         Ok(res)
     }
 
-    /// Read the blob ids of the row a permanent delete will remove.
+    /// Validate metadata on the row a permanent delete will remove.
     ///
-    /// The code parses the row before the delete. A parse failure keeps the
-    /// row and its blob references. The caller reports that failure for the
-    /// key and skips the delete. A missing row has no ids. S3 treats that
-    /// delete as idempotent.
-    async fn blob_ids_for_permanent_delete(
+    /// A parse failure keeps the row and its blob references. The caller
+    /// reports that failure for the key and skips the delete. A missing row
+    /// is idempotent.
+    async fn validate_delete_target_metadata(
         &self,
         bucket: &str,
         key: &str,
         version_id: Option<&str>,
-    ) -> S3Result<Vec<String>> {
+    ) -> S3Result<()> {
         let target = version_id.unwrap_or("null");
         let row = match self.repo.get_object_version(bucket, key, target).await {
             Ok(row) => row,
-            Err(err) if *err.code() == S3ErrorCode::NoSuchKey => return Ok(Vec::new()),
+            Err(err) if *err.code() == S3ErrorCode::NoSuchKey => return Ok(()),
             Err(err) => return Err(err),
         };
+        if row.is_delete_marker {
+            return Ok(());
+        }
+        let _metadata: Metadata = serde_json::from_value(row.content).map_err(|err| {
+            tracing::warn!(error.message = %err, "The server cannot parse the stored object metadata");
+            S3Error::internal_error(std::io::Error::other(
+                "The server cannot parse the stored object metadata",
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Return blob ids from a row that the delete operation removed.
+    fn deleted_blob_ids(row: &crate::storage::ObjectRow) -> S3Result<Vec<String>> {
         if row.is_delete_marker {
             return Ok(Vec::new());
         }
@@ -961,20 +974,18 @@ impl<B: Backend> TeleS3<B> {
         for obj in req.input.delete.objects.clone() {
             let vid = obj.version_id.clone();
             if is_versioned {
-                let blob_ids = if vid.is_some() {
-                    match self
-                        .blob_ids_for_permanent_delete(&req.input.bucket, &obj.key, vid.as_deref())
+                if vid.is_some()
+                    && let Err(err) = self
+                        .validate_delete_target_metadata(
+                            &req.input.bucket,
+                            &obj.key,
+                            vid.as_deref(),
+                        )
                         .await
-                    {
-                        Ok(ids) => ids,
-                        Err(err) => {
-                            errors.push(delete_key_error(obj.key.clone(), vid.clone(), &err));
-                            continue;
-                        }
-                    }
-                } else {
-                    Vec::new()
-                };
+                {
+                    errors.push(delete_key_error(obj.key.clone(), vid.clone(), &err));
+                    continue;
+                }
                 match self
                     .repo
                     .delete_object_versioned(&req.input.bucket, &obj.key, vid.as_deref())
@@ -982,7 +993,7 @@ impl<B: Backend> TeleS3<B> {
                 {
                     Ok((Some(m), is_marker)) => {
                         if !m.is_delete_marker && !is_marker {
-                            all_blob_ids.extend(blob_ids);
+                            all_blob_ids.extend(Self::deleted_blob_ids(&m)?);
                         }
                         deleted_objects.push(DeletedObject {
                             key: Some(m.id.clone()),
@@ -1018,16 +1029,13 @@ impl<B: Backend> TeleS3<B> {
                 // Non-versioned: pass a versionId through to the repo, where it
                 // addresses the "null" version on match and is an idempotent
                 // NoSuchKey otherwise. Never silently skip the delete.
-                let blob_ids = match self
-                    .blob_ids_for_permanent_delete(&req.input.bucket, &obj.key, vid.as_deref())
+                if let Err(err) = self
+                    .validate_delete_target_metadata(&req.input.bucket, &obj.key, vid.as_deref())
                     .await
                 {
-                    Ok(ids) => ids,
-                    Err(err) => {
-                        errors.push(delete_key_error(obj.key.clone(), vid.clone(), &err));
-                        continue;
-                    }
-                };
+                    errors.push(delete_key_error(obj.key.clone(), vid.clone(), &err));
+                    continue;
+                }
                 match self
                     .repo
                     .delete_object_versioned(&req.input.bucket, &obj.key, vid.as_deref())
@@ -1035,7 +1043,7 @@ impl<B: Backend> TeleS3<B> {
                 {
                     Ok((Some(m), _)) => {
                         if !m.is_delete_marker {
-                            all_blob_ids.extend(blob_ids);
+                            all_blob_ids.extend(Self::deleted_blob_ids(&m)?);
                         }
                         deleted_objects.push(DeletedObject {
                             key: Some(m.id.clone()),
@@ -2254,6 +2262,35 @@ mod tests {
             .await
             .expect("unversioned head must succeed");
         assert_eq!(res.output.version_id, None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn bulk_delete_releases_the_blob_from_the_deleted_null_row() {
+        let svc = spacious_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .put_bucket_versioning("b", Some("Suspended".into()))
+            .await
+            .expect("suspend versioning");
+        svc.put_object_inner(put_body_req("b", "k", Some(1), b"a".to_vec()))
+            .await
+            .expect("put object");
+        let blob_id = object_blob_id(&svc, "k").await;
+
+        let res = svc
+            .delete_objects_inner(delete_objects_req("b", vec!["k"]))
+            .await
+            .expect("bulk delete");
+        assert_eq!(res.output.errors.unwrap_or_default().len(), 0);
+        assert_eq!(
+            svc.repo.blob_ref_count(&blob_id).await.expect("blob refs"),
+            0,
+            "the deleted null row must release its blob"
+        );
     }
 
     /// Bulk delete reports corrupt metadata. The delete skips that row. The delete still removes valid keys.
