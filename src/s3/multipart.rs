@@ -935,6 +935,7 @@ impl<B: Backend> TeleS3<B> {
             .map(|model| MultipartUpload {
                 key: Some(model.object_id.clone()),
                 upload_id: Some(model.upload_id.clone()),
+                initiated: model.initiated_at.map(chrono_to_timestamp),
                 ..Default::default()
             })
             .collect();
@@ -2202,6 +2203,34 @@ mod tests {
         assert_eq!(page2.is_truncated, Some(false));
         assert_eq!(page2.next_key_marker, None);
         assert_eq!(page2.next_upload_id_marker, None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn list_uploads_reports_stable_initiated_timestamp() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        let first = svc
+            .list_multipart_uploads_inner(list_uploads_req(None, None, None))
+            .await
+            .expect("list before part")
+            .output;
+        let initiated = first.uploads.expect("uploads")[0]
+            .initiated
+            .clone()
+            .expect("initiated timestamp");
+
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("upload part");
+        let second = svc
+            .list_multipart_uploads_inner(list_uploads_req(None, None, None))
+            .await
+            .expect("list after part")
+            .output;
+        assert_eq!(
+            second.uploads.expect("uploads")[0].initiated,
+            Some(initiated)
+        );
     }
 
     #[tokio::test]

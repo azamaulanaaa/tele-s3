@@ -1212,13 +1212,32 @@ async fn multipart_complete_and_abort_match_across_backends() {
         assert_eq!(models.len(), 1, "{name}");
         assert!(!truncated, "{name}");
         assert_eq!(models[0].upload_id, "u1", "{name}");
+        let initiated = models[0].initiated_at.expect("initiated timestamp");
         assert_eq!(repo.get_bucket_upload_count("b").await.expect("count"), 1);
 
+        repo.upsert_multipart_upload_state(MultipartUploadStateUpdate {
+            bucket: "b".into(),
+            key: "k".into(),
+            upload_id: "u1".into(),
+            content_type: None,
+            user_metadata: serde_json::json!({}),
+            tags: serde_json::json!([]),
+            checksum_algorithm: None,
+            checksum_type: None,
+            content: upload_content.clone(),
+        })
+        .await
+        .expect("update upload content");
         let state = repo
             .get_multipart_upload_state("b", "k", "u1")
             .await
             .expect("upload state");
         assert_eq!(state.content, upload_content, "{name}");
+        assert_eq!(
+            state.initiated_at,
+            Some(initiated),
+            "{name}: part updates keep the initiated timestamp"
+        );
 
         let (version_id, released, _) = repo
             .complete_multipart_upload(MultipartCompletion {

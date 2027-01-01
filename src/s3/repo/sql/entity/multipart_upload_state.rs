@@ -21,6 +21,8 @@ pub(crate) struct Model {
     pub checksum_algorithm: Option<String>,
     /// Checksum mode captured at creation.
     pub checksum_type: Option<String>,
+    /// Time the upload was initiated.
+    pub initiated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub content: serde_json::Value,
 }
 

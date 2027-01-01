@@ -68,6 +68,7 @@ impl Repository {
                             tags: Some(tags),
                             checksum_algorithm,
                             checksum_type,
+                            initiated_at: Some(chrono::Local::now().to_utc()),
                             content,
                         },
                     };

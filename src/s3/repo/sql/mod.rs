@@ -149,6 +149,7 @@ impl From<entity::multipart_upload_state::Model> for crate::storage::MultipartUp
             tags: model.tags,
             checksum_algorithm: model.checksum_algorithm,
             checksum_type: model.checksum_type,
+            initiated_at: model.initiated_at,
             content: model.content,
         }
     }

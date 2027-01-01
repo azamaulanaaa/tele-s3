@@ -150,6 +150,9 @@ pub(crate) struct MultipartUploadRow {
     /// Checksum mode captured at creation.
     #[serde(default)]
     pub checksum_type: Option<String>,
+    /// Time the upload was initiated.
+    #[serde(default)]
+    pub initiated_at: Option<DateTime<Utc>>,
     /// Part layout document.
     pub content: serde_json::Value,
 }
