@@ -1129,7 +1129,7 @@ async fn test_create_multipart_upload() -> anyhow::Result<()> {
     let mut completed_part = CompletedMultipartUpload::builder();
     for (idx, content) in objects_content.iter().enumerate() {
         let part_number = (idx as i32) + 1;
-        let _ = client
+        let res = client
             .upload_part()
             .bucket(bucket_name)
             .upload_id(&upload_id)
@@ -1139,9 +1139,14 @@ async fn test_create_multipart_upload() -> anyhow::Result<()> {
             .send()
             .await
             .context("upload part")?;
+        let e_tag = res.e_tag.context("missing part etag")?;
 
-        completed_part =
-            completed_part.parts(CompletedPart::builder().part_number(part_number).build());
+        completed_part = completed_part.parts(
+            CompletedPart::builder()
+                .part_number(part_number)
+                .e_tag(e_tag)
+                .build(),
+        );
     }
     let completed_part = completed_part.build();
 
@@ -1192,8 +1197,9 @@ async fn test_complete_multipart_rejects_a_small_non_last_part() -> anyhow::Resu
         res.upload_id.context("missing upload id")?
     };
 
+    let mut completed = CompletedMultipartUpload::builder();
     for part_number in [1, 2] {
-        let _ = client
+        let res = client
             .upload_part()
             .bucket(bucket_name)
             .upload_id(&upload_id)
@@ -1203,12 +1209,15 @@ async fn test_complete_multipart_rejects_a_small_non_last_part() -> anyhow::Resu
             .send()
             .await
             .context("upload part")?;
+        let e_tag = res.e_tag.context("missing part etag")?;
+        completed = completed.parts(
+            CompletedPart::builder()
+                .part_number(part_number)
+                .e_tag(e_tag)
+                .build(),
+        );
     }
-
-    let completed = CompletedMultipartUpload::builder()
-        .parts(CompletedPart::builder().part_number(1).build())
-        .parts(CompletedPart::builder().part_number(2).build())
-        .build();
+    let completed = completed.build();
 
     let err = {
         let res = client
@@ -1579,7 +1588,7 @@ async fn test_upload_part_copy() -> anyhow::Result<()> {
 
         let copy_source = format!("{bucket_name}/{source_name}");
 
-        let _ = client
+        let res = client
             .upload_part_copy()
             .bucket(bucket_name)
             .key("dest-ranged")
@@ -1590,8 +1599,12 @@ async fn test_upload_part_copy() -> anyhow::Result<()> {
             .send()
             .await
             .context("upload ranged part copy")?;
+        let e_tag = res
+            .copy_part_result
+            .and_then(|r| r.e_tag)
+            .context("missing copied part etag")?;
 
-        let completed_part = CompletedPart::builder().part_number(1).build();
+        let completed_part = CompletedPart::builder().part_number(1).e_tag(e_tag).build();
         let completed = CompletedMultipartUpload::builder()
             .parts(completed_part)
             .build();
@@ -1867,7 +1880,7 @@ async fn test_upload_part_copy_shares_without_harming_source() -> anyhow::Result
             res.upload_id.context("missing upload id")?
         };
 
-        let _ = client
+        let res = client
             .upload_part_copy()
             .bucket(bucket_name)
             .key("dest-survives")
@@ -1878,9 +1891,13 @@ async fn test_upload_part_copy_shares_without_harming_source() -> anyhow::Result
             .send()
             .await
             .context("ranged part copy")?;
+        let e_tag = res
+            .copy_part_result
+            .and_then(|r| r.e_tag)
+            .context("missing copied part etag")?;
 
         let completed = CompletedMultipartUpload::builder()
-            .parts(CompletedPart::builder().part_number(1).build())
+            .parts(CompletedPart::builder().part_number(1).e_tag(e_tag).build())
             .build();
 
         let _ = client
@@ -2055,12 +2072,8 @@ async fn test_conditional_writes() -> anyhow::Result<()> {
             res.upload_id.expect("missing upload id")
         };
 
-        let completed = CompletedMultipartUpload::builder()
-            .parts(CompletedPart::builder().part_number(1).build())
-            .build();
-
         // A real part must exist for the eventual unconditional retry.
-        let _ = client
+        let res = client
             .upload_part()
             .bucket(bucket_name)
             .key("k")
@@ -2070,6 +2083,15 @@ async fn test_conditional_writes() -> anyhow::Result<()> {
             .send()
             .await
             .context("upload part")?;
+        let e_tag = res.e_tag.context("missing part etag")?;
+        let completed = CompletedMultipartUpload::builder()
+            .parts(
+                CompletedPart::builder()
+                    .part_number(1)
+                    .e_tag(e_tag.clone())
+                    .build(),
+            )
+            .build();
 
         let err = {
             let res = client
@@ -2093,7 +2115,7 @@ async fn test_conditional_writes() -> anyhow::Result<()> {
         // The upload survives a rejected completion; an unconditional
         // retry succeeds.
         let completed = CompletedMultipartUpload::builder()
-            .parts(CompletedPart::builder().part_number(1).build())
+            .parts(CompletedPart::builder().part_number(1).e_tag(e_tag).build())
             .build();
 
         let _ = client
@@ -2423,7 +2445,7 @@ async fn test_object_metadata() -> anyhow::Result<()> {
         res.upload_id.context("missing upload id")?
     };
 
-    let _ = client
+    let res = client
         .upload_part()
         .bucket(bucket_name)
         .key("mpu-meta")
@@ -2433,9 +2455,10 @@ async fn test_object_metadata() -> anyhow::Result<()> {
         .send()
         .await
         .context("upload part")?;
+    let e_tag = res.e_tag.context("missing part etag")?;
 
     let completed = CompletedMultipartUpload::builder()
-        .parts(CompletedPart::builder().part_number(1).build())
+        .parts(CompletedPart::builder().part_number(1).e_tag(e_tag).build())
         .build();
 
     let _ = client

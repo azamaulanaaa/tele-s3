@@ -39,6 +39,17 @@ const MIN_MULTIPART_PART_SIZE: u64 = 5 * 1024 * 1024;
 ///
 /// Every part except the part with the highest part number must be at least
 /// 5 MiB. A single short part is valid. A short last part is valid.
+/// Return true when `etag` matches `hash`.
+///
+/// The check removes optional quotes and ignores ASCII case.
+fn etag_matches_hash(etag: &ETag, hash: &str) -> bool {
+    let value = match etag {
+        ETag::Strong(value) | ETag::Weak(value) => value.as_str(),
+    };
+
+    value.trim().trim_matches('"').eq_ignore_ascii_case(hash)
+}
+
 fn validate_multipart_part_sizes(parts: &[(i32, u64)]) -> S3Result<()> {
     let Some(last_part_number) = parts.iter().map(|(part_number, _)| *part_number).max() else {
         return Ok(());
@@ -302,11 +313,23 @@ impl<B: Backend> TeleS3<B> {
             .multipart_upload
             .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidPart))?
             .parts
-            .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidPart))?
-            .into_iter()
-            .map(|v| v.part_number)
-            .collect::<Option<Vec<_>>>()
             .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidPart))?;
+        if requested_parts.is_empty() {
+            return Err(S3Error::new(S3ErrorCode::InvalidPart));
+        }
+
+        let requested: Vec<(i32, Option<ETag>)> = requested_parts
+            .into_iter()
+            .map(|part| {
+                let part_number = part
+                    .part_number
+                    .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidPart))?;
+                Ok((part_number, part.e_tag))
+            })
+            .collect::<S3Result<Vec<_>>>()?;
+        if requested.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(S3Error::new(S3ErrorCode::InvalidPartOrder));
+        }
 
         let model = self
             .repo
@@ -320,17 +343,25 @@ impl<B: Backend> TeleS3<B> {
             serde_json::from_value::<BTreeMap<i32, MultipartUploadPart>>(model.content)
                 .map_err(S3Error::internal_error)?;
 
-        let filtered_content = requested_parts
-            .iter()
-            .map(|index| content.remove(index))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidPart))?;
+        let mut filtered_content = Vec::with_capacity(requested.len());
+        for (part_number, requested_etag) in &requested {
+            let part = content
+                .remove(part_number)
+                .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidPart))?;
+            let requested_etag = requested_etag
+                .as_ref()
+                .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidPart))?;
+            if !etag_matches_hash(requested_etag, &part.hash) {
+                return Err(S3Error::new(S3ErrorCode::InvalidPart));
+            }
+            filtered_content.push(part);
+        }
 
         // The precondition gate above runs first. A stale If-Match must fail
         // as PreconditionFailed, not as EntityTooSmall.
-        let part_sizes: Vec<(i32, u64)> = requested_parts
+        let part_sizes: Vec<(i32, u64)> = requested
             .iter()
-            .copied()
+            .map(|(part_number, _)| *part_number)
             .zip(
                 filtered_content
                     .iter()
@@ -956,18 +987,16 @@ mod tests {
         }
     }
 
-    fn complete_upload_req(upload_id: &str) -> S3Request<CompleteMultipartUploadInput> {
+    fn complete_upload_parts_req(
+        upload_id: &str,
+        parts: Vec<s3s::dto::CompletedPart>,
+    ) -> S3Request<CompleteMultipartUploadInput> {
         S3Request {
             input: CompleteMultipartUploadInput {
                 bucket: "b".to_string(),
                 key: "k".to_string(),
                 upload_id: upload_id.to_string(),
-                multipart_upload: Some(s3s::dto::CompletedMultipartUpload {
-                    parts: Some(vec![s3s::dto::CompletedPart {
-                        part_number: Some(1),
-                        ..Default::default()
-                    }]),
-                }),
+                multipart_upload: Some(s3s::dto::CompletedMultipartUpload { parts: Some(parts) }),
                 ..Default::default()
             },
             method: http::Method::POST,
@@ -979,6 +1008,18 @@ mod tests {
             service: None,
             trailing_headers: None,
         }
+    }
+
+    fn complete_upload_req(upload_id: &str) -> S3Request<CompleteMultipartUploadInput> {
+        let etag = hex::encode(md5::Md5::digest(b"x"));
+        complete_upload_parts_req(
+            upload_id,
+            vec![s3s::dto::CompletedPart {
+                part_number: Some(1),
+                e_tag: Some(ETag::Strong(etag)),
+                ..Default::default()
+            }],
+        )
     }
 
     fn upload_one_byte_part_req(upload_id: &str) -> S3Request<UploadPartInput> {
@@ -1121,6 +1162,115 @@ mod tests {
             .complete_multipart_upload_inner(complete_upload_req(&upload_id))
             .await
             .expect("completing onto an absent key is a normal first write");
+        assert_eq!(res.output.key.as_deref(), Some("k"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn complete_multipart_rejects_an_empty_parts_list() {
+        let (svc, upload_id) = test_service_with_upload().await;
+
+        let err = svc
+            .complete_multipart_upload_inner(complete_upload_parts_req(&upload_id, Vec::new()))
+            .await
+            .expect_err("an empty parts list must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidPart);
+        svc.repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("the upload must survive an empty completion");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn complete_multipart_rejects_parts_out_of_order() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        let req = complete_upload_parts_req(
+            &upload_id,
+            vec![
+                s3s::dto::CompletedPart {
+                    part_number: Some(2),
+                    ..Default::default()
+                },
+                s3s::dto::CompletedPart {
+                    part_number: Some(1),
+                    ..Default::default()
+                },
+            ],
+        );
+
+        let err = svc
+            .complete_multipart_upload_inner(req)
+            .await
+            .expect_err("out-of-order parts must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidPartOrder);
+        svc.repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("the upload must survive an invalid order");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn complete_multipart_rejects_a_stale_or_missing_etag() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("upload part");
+
+        let stale = complete_upload_parts_req(
+            &upload_id,
+            vec![s3s::dto::CompletedPart {
+                part_number: Some(1),
+                e_tag: Some(ETag::Strong("stale".into())),
+                ..Default::default()
+            }],
+        );
+        let err = svc
+            .complete_multipart_upload_inner(stale)
+            .await
+            .expect_err("a stale ETag must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidPart);
+
+        let missing = complete_upload_parts_req(
+            &upload_id,
+            vec![s3s::dto::CompletedPart {
+                part_number: Some(1),
+                ..Default::default()
+            }],
+        );
+        let err = svc
+            .complete_multipart_upload_inner(missing)
+            .await
+            .expect_err("a missing ETag must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidPart);
+        svc.repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("the upload must survive an invalid ETag");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn complete_multipart_accepts_a_quoted_case_insensitive_etag() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("upload part");
+        let etag = format!("\"{}\"", hex::encode(md5::Md5::digest(b"x")).to_uppercase());
+        let req = complete_upload_parts_req(
+            &upload_id,
+            vec![s3s::dto::CompletedPart {
+                part_number: Some(1),
+                e_tag: Some(ETag::Strong(etag)),
+                ..Default::default()
+            }],
+        );
+
+        let res = svc
+            .complete_multipart_upload_inner(req)
+            .await
+            .expect("a valid ordered completion must succeed");
         assert_eq!(res.output.key.as_deref(), Some("k"));
     }
 
