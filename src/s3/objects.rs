@@ -1150,20 +1150,23 @@ impl<B: Backend> TeleS3<B> {
         let max_keys = checked_max_keys(req.input.max_keys)?;
         let limit =
             usize::try_from(max_keys).map_err(|_| S3Error::new(S3ErrorCode::InvalidArgument))?;
-        // Fetch one extra row so truncation is detected from actual
-        // remaining data instead of guessing from a full page.
-        let fetch_max = max_keys.saturating_add(1);
-        let (versions, delete_markers) = self
-            .repo
-            .list_object_versions(
-                &req.input.bucket,
-                req.input.prefix.clone(),
-                req.input.delimiter.clone(),
-                req.input.key_marker.clone(),
-                req.input.version_id_marker.clone(),
-                Some(fetch_max),
-            )
-            .await?;
+        let (versions, delete_markers) = if max_keys == 0 {
+            (Vec::new(), Vec::new())
+        } else {
+            // Fetch one extra row so truncation is detected from actual
+            // remaining data instead of guessing from a full page.
+            let fetch_max = max_keys.saturating_add(1);
+            self.repo
+                .list_object_versions(
+                    &req.input.bucket,
+                    req.input.prefix.clone(),
+                    req.input.delimiter.clone(),
+                    req.input.key_marker.clone(),
+                    req.input.version_id_marker.clone(),
+                    Some(fetch_max),
+                )
+                .await?
+        };
 
         // Recombine in global order (key asc, last-modified desc) so the
         // truncation cursor points at the true last returned entry,
@@ -3004,6 +3007,42 @@ mod tests {
             }
         }
         assert_eq!(v2_entries, ["prefix:a/", "key:b", "prefix:c/", "key:d"]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn list_object_versions_with_max_keys_zero_returns_no_entries() {
+        let empty = test_service().await;
+        empty
+            .repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        let res = empty
+            .list_object_versions_inner(list_versions_req("b", Some(0)))
+            .await
+            .expect("empty max-keys=0");
+        assert!(res.output.versions.unwrap_or_default().is_empty());
+        assert!(res.output.delete_markers.unwrap_or_default().is_empty());
+        assert!(res.output.common_prefixes.unwrap_or_default().is_empty());
+        assert_eq!(res.output.is_truncated, Some(false));
+        assert_eq!(res.output.next_key_marker, None);
+        assert_eq!(res.output.next_version_id_marker, None);
+        assert_eq!(res.output.max_keys, Some(0));
+
+        let populated = test_service().await;
+        seed_versions(&populated, &["a/1", "a/2"]).await;
+        let res = populated
+            .list_object_versions_inner(list_versions_paged_req("b", 0, Some("/"), None, None))
+            .await
+            .expect("populated max-keys=0");
+        assert!(res.output.versions.unwrap_or_default().is_empty());
+        assert!(res.output.delete_markers.unwrap_or_default().is_empty());
+        assert!(res.output.common_prefixes.unwrap_or_default().is_empty());
+        assert_eq!(res.output.is_truncated, Some(false));
+        assert_eq!(res.output.next_key_marker, None);
+        assert_eq!(res.output.next_version_id_marker, None);
+        assert_eq!(res.output.max_keys, Some(0));
     }
 
     #[tokio::test]
