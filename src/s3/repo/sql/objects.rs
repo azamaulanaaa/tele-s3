@@ -10,7 +10,7 @@ use tracing::instrument;
 use super::Repository;
 use super::entity;
 use super::{ObjectWrite, PutCondition};
-use crate::s3::objects::MAX_KEYS_CEILING;
+use crate::s3::objects::{MAX_KEYS_CEILING, common_prefix_for};
 use crate::s3::repo::{ObjectListRow, ObjectVersionRow};
 use crate::storage::{BucketRow, ObjectRow};
 
@@ -75,6 +75,21 @@ pub(super) fn delimiter_position_expressions(
 fn prefix_matches(column: entity::object::Column, prefix: &str) -> sea_orm::sea_query::SimpleExpr {
     Expr::cust_with_exprs(
         "SUBSTR(?, 1, ?) = ?",
+        [
+            column.into_expr(),
+            (prefix.chars().count() as i32).into(),
+            prefix.to_owned().into(),
+        ],
+    )
+}
+
+/// Exclude keys that begin with `prefix`.
+fn prefix_not_matches(
+    column: entity::object::Column,
+    prefix: &str,
+) -> sea_orm::sea_query::SimpleExpr {
+    Expr::cust_with_exprs(
+        "SUBSTR(?, 1, ?) <> ?",
         [
             column.into_expr(),
             (prefix.chars().count() as i32).into(),
@@ -787,6 +802,12 @@ impl Repository {
         backend: sea_orm::DbBackend,
     ) -> sea_orm::Select<entity::object::Entity> {
         let (delimiter_position, group_position) = delimiter_position_expressions(backend);
+        let marker_prefix = match (marker, delimiter) {
+            (Some(marker), Some(delimiter)) => {
+                common_prefix_for(marker, prefix.unwrap_or_default(), delimiter)
+            }
+            _ => None,
+        };
         let mut query = entity::object::Entity::find()
             .filter(entity::object::Column::BucketId.eq(bucket))
             .filter(entity::object::Column::IsLatest.eq(true))
@@ -797,6 +818,11 @@ impl Repository {
                     .add_option(prefix.map(|prefix| entity::object::Column::Id.gte(prefix)))
                     .add_option(
                         prefix.map(|prefix| prefix_matches(entity::object::Column::Id, prefix)),
+                    )
+                    .add_option(
+                        marker_prefix
+                            .as_deref()
+                            .map(|prefix| prefix_not_matches(entity::object::Column::Id, prefix)),
                     ),
             )
             .order_by_asc(entity::object::Column::Id);
@@ -804,66 +830,72 @@ impl Repository {
         if let Some(delimiter) = delimiter {
             let prefix_len = super::query_prefix_len(prefix.map_or(0, |p| p.chars().count()));
 
-            query =
-                query.filter(
-                    Condition::any()
-                        .add(
-                            Expr::cust_with_exprs(
-                                delimiter_position,
-                                [
-                                    entity::object::Column::Id.into_expr(),
-                                    (prefix_len + 1).into(),
-                                    delimiter.to_owned().into(),
-                                ],
-                            )
-                            .eq(0),
+            query = query.filter(
+                Condition::any()
+                    .add(
+                        Expr::cust_with_exprs(
+                            delimiter_position,
+                            [
+                                entity::object::Column::Id.into_expr(),
+                                (prefix_len + 1).into(),
+                                delimiter.to_owned().into(),
+                            ],
                         )
-                        .add(
-                            entity::object::Column::Id.in_subquery(
-                                Query::select()
-                                    .expr(entity::object::Column::Id.min())
-                                    .from(entity::object::Entity)
-                                    .distinct()
-                                    .cond_where(
-                                        Condition::all()
-                                            .add(entity::object::Column::BucketId.eq(bucket))
-                                            .add(entity::object::Column::IsLatest.eq(true))
-                                            .add(entity::object::Column::IsDeleteMarker.eq(false))
-                                            .add_option(marker.map(|marker| {
+                        .eq(0),
+                    )
+                    .add(
+                        entity::object::Column::Id.in_subquery(
+                            Query::select()
+                                .expr(entity::object::Column::Id.min())
+                                .from(entity::object::Entity)
+                                .distinct()
+                                .cond_where(
+                                    Condition::all()
+                                        .add(entity::object::Column::BucketId.eq(bucket))
+                                        .add(entity::object::Column::IsLatest.eq(true))
+                                        .add(entity::object::Column::IsDeleteMarker.eq(false))
+                                        .add_option(
+                                            marker.map(|marker| {
                                                 entity::object::Column::Id.gt(marker)
-                                            }))
-                                            .add_option(prefix.map(|prefix| {
+                                            }),
+                                        )
+                                        .add_option(
+                                            prefix.map(|prefix| {
                                                 entity::object::Column::Id.gte(prefix)
-                                            }))
-                                            .add_option(prefix.map(|prefix| {
-                                                prefix_matches(entity::object::Column::Id, prefix)
-                                            }))
-                                            .add(
-                                                Expr::cust_with_exprs(
-                                                    delimiter_position,
-                                                    [
-                                                        entity::object::Column::Id.into_expr(),
-                                                        (prefix_len + 1).into(),
-                                                        delimiter.to_owned().into(),
-                                                    ],
-                                                )
-                                                .ne(0),
-                                            ),
-                                    )
-                                    .add_group_by([Expr::cust_with_exprs(
-                                        group_position,
-                                        [
-                                            entity::object::Column::Id.into_expr(),
-                                            prefix_len.into(),
-                                            entity::object::Column::Id.into_expr(),
-                                            (prefix_len + 1).into(),
-                                            delimiter.to_owned().into(),
-                                        ],
-                                    )])
-                                    .to_owned(),
-                            ),
+                                            }),
+                                        )
+                                        .add_option(prefix.map(|prefix| {
+                                            prefix_matches(entity::object::Column::Id, prefix)
+                                        }))
+                                        .add_option(marker_prefix.as_deref().map(|prefix| {
+                                            prefix_not_matches(entity::object::Column::Id, prefix)
+                                        }))
+                                        .add(
+                                            Expr::cust_with_exprs(
+                                                delimiter_position,
+                                                [
+                                                    entity::object::Column::Id.into_expr(),
+                                                    (prefix_len + 1).into(),
+                                                    delimiter.to_owned().into(),
+                                                ],
+                                            )
+                                            .ne(0),
+                                        ),
+                                )
+                                .add_group_by([Expr::cust_with_exprs(
+                                    group_position,
+                                    [
+                                        entity::object::Column::Id.into_expr(),
+                                        prefix_len.into(),
+                                        entity::object::Column::Id.into_expr(),
+                                        (prefix_len + 1).into(),
+                                        delimiter.to_owned().into(),
+                                    ],
+                                )])
+                                .to_owned(),
                         ),
-                );
+                    ),
+            );
         }
 
         query

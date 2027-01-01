@@ -168,6 +168,16 @@ async fn objects_and_listings_match_across_backends() {
         );
 
         let rows = repo
+            .list_objects("b", None, Some("/".into()), Some("a/x".into()), 1000)
+            .await
+            .expect("list delimiter after group marker");
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["b"],
+            "{name}: a marker inside a prefix group skips the rest of that group"
+        );
+
+        let rows = repo
             .list_objects("b", None, None, Some("a".into()), 1000)
             .await
             .expect("list marker");

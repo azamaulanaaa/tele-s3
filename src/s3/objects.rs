@@ -96,7 +96,7 @@ type ListRow<'a> = (&'a str, u32, chrono::DateTime<chrono::Utc>);
 /// The `CommonPrefix` a key rolls into, or `None` when it is listed whole.
 ///
 /// The code splits the part of `key` after `prefix` at its first `delimiter`. The common prefix is `prefix` plus the segment before it. A key with no delimiter after the prefix is its own `Object`.
-fn common_prefix_for(key: &str, prefix: &str, delimiter: &str) -> Option<String> {
+pub(crate) fn common_prefix_for(key: &str, prefix: &str, delimiter: &str) -> Option<String> {
     let without_prefix = key.strip_prefix(prefix).unwrap_or(key);
 
     without_prefix
@@ -106,7 +106,9 @@ fn common_prefix_for(key: &str, prefix: &str, delimiter: &str) -> Option<String>
 
 /// Roll one page of listing rows into `Object`s and `CommonPrefix`es, and derive the cursor that resumes the page after it.
 ///
-/// Both list shapes (v1 and v2) roll up identically. The rule lives here once. `truncated` is the raw-row overflow flag. The cursor is the last row's key. It is present only when that flag is set.
+/// Both list shapes (v1 and v2) roll up identically. The rule lives here once.
+/// `truncated` is the raw-row overflow flag. The cursor is the last row's key.
+/// It is present only when that flag is set.
 fn rollup_list_page<'a>(
     rows: impl IntoIterator<Item = ListRow<'a>>,
     prefix: &str,
@@ -114,27 +116,32 @@ fn rollup_list_page<'a>(
     truncated: bool,
 ) -> (Vec<Object>, Vec<CommonPrefix>, Option<String>) {
     let mut last_key = None;
+    let mut contents = Vec::new();
+    let mut common_prefixes: Vec<CommonPrefix> = Vec::new();
 
-    let (contents, common_prefixes) = rows.into_iter().fold(
-        (Vec::<Object>::new(), Vec::<CommonPrefix>::new()),
-        |mut result, (key, size, last_modified)| {
-            last_key = Some(key.to_owned());
+    for (key, size, last_modified) in rows {
+        last_key = Some(key.to_owned());
 
-            match delimiter.and_then(|delimiter| common_prefix_for(key, prefix, delimiter)) {
-                Some(common_prefix) => result.1.push(CommonPrefix {
-                    prefix: Some(common_prefix),
-                }),
-                None => result.0.push(Object {
-                    key: Some(key.to_owned()),
-                    size: Some(size.into()),
-                    last_modified: Some(chrono_to_timestamp(last_modified)),
-                    ..Default::default()
-                }),
+        match delimiter.and_then(|delimiter| common_prefix_for(key, prefix, delimiter)) {
+            Some(common_prefix) => {
+                if common_prefixes
+                    .last()
+                    .and_then(|prefix| prefix.prefix.as_deref())
+                    != Some(common_prefix.as_str())
+                {
+                    common_prefixes.push(CommonPrefix {
+                        prefix: Some(common_prefix),
+                    });
+                }
             }
-
-            result
-        },
-    );
+            None => contents.push(Object {
+                key: Some(key.to_owned()),
+                size: Some(size.into()),
+                last_modified: Some(chrono_to_timestamp(last_modified)),
+                ..Default::default()
+            }),
+        }
+    }
 
     let next_marker = truncated.then_some(last_key).flatten();
 
@@ -1117,13 +1124,14 @@ impl<B: Backend> TeleS3<B> {
         );
 
         let is_truncated = next_marker.is_some();
+        let key_count = contents.len() + common_prefixes.len();
 
         let res = S3Response::new(ListObjectsV2Output {
             contents: Some(contents),
             common_prefixes: Some(common_prefixes),
             is_truncated: Some(is_truncated),
             next_continuation_token: next_marker,
-            key_count: Some(response_count(models.len())),
+            key_count: Some(response_count(key_count)),
             max_keys: Some(max_keys),
             name: Some(req.input.bucket),
             prefix: req.input.prefix,
@@ -2918,6 +2926,88 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::expect_used)]
+    async fn delimiter_pages_emit_each_common_prefix_once() {
+        let svc = test_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        for key in ["a/1", "a/2", "b", "c/1", "c/2", "d"] {
+            svc.repo
+                .cas_put_object(
+                    "b".into(),
+                    key.into(),
+                    ObjectWrite {
+                        size: 0,
+                        content_type: None,
+                        etag: Some("e1".into()),
+                        content: serde_json::json!({"item": []}),
+                        user_metadata: serde_json::json!({}),
+                        checksums: serde_json::json!({}),
+                        tags: serde_json::json!([]),
+                    },
+                    super::super::repo::PutCondition::None,
+                )
+                .await
+                .expect("seed object");
+        }
+
+        let mut marker: Option<String> = None;
+        let mut entries = Vec::new();
+        for _ in 0..10 {
+            let mut req = list_req("b", Some(1));
+            req.input.delimiter = Some("/".into());
+            req.input.marker = marker;
+            let res = svc
+                .list_objects_inner(req)
+                .await
+                .expect("list objects page");
+            for prefix in res.output.common_prefixes.unwrap_or_default() {
+                entries.push(format!("prefix:{}", prefix.prefix.expect("prefix")));
+            }
+            for object in res.output.contents.unwrap_or_default() {
+                entries.push(format!("key:{}", object.key.expect("key")));
+            }
+            if res.output.is_truncated == Some(true) {
+                marker = res.output.next_marker;
+                assert!(marker.is_some());
+            } else {
+                assert_eq!(res.output.next_marker, None);
+                break;
+            }
+        }
+        assert_eq!(entries, ["prefix:a/", "key:b", "prefix:c/", "key:d"]);
+
+        let mut token: Option<String> = None;
+        let mut v2_entries = Vec::new();
+        for _ in 0..10 {
+            let mut req = list_v2_req("b", Some(1));
+            req.input.delimiter = Some("/".into());
+            req.input.continuation_token = token;
+            let res = svc
+                .list_objects_v2_inner(req)
+                .await
+                .expect("list objects v2 page");
+            for prefix in res.output.common_prefixes.unwrap_or_default() {
+                v2_entries.push(format!("prefix:{}", prefix.prefix.expect("prefix")));
+            }
+            for object in res.output.contents.unwrap_or_default() {
+                v2_entries.push(format!("key:{}", object.key.expect("key")));
+            }
+            assert_eq!(res.output.key_count, Some(1));
+            if res.output.is_truncated == Some(true) {
+                token = res.output.next_continuation_token;
+                assert!(token.is_some());
+            } else {
+                assert_eq!(res.output.next_continuation_token, None);
+                break;
+            }
+        }
+        assert_eq!(v2_entries, ["prefix:a/", "key:b", "prefix:c/", "key:d"]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
     async fn default_max_keys_is_the_ceiling() {
         let svc = test_service().await;
         svc.repo
@@ -3017,12 +3107,7 @@ mod tests {
         );
 
         assert_eq!(contents, [] as [s3s::dto::Object; 0]);
-        // Known quirk, preserved as-is: the rollup is per row, so a prefix
-        // shared by several rows is emitted once per row.
-        assert_eq!(
-            listed_prefixes(&prefixes),
-            vec!["photos/", "photos/", "docs/"]
-        );
+        assert_eq!(listed_prefixes(&prefixes), vec!["photos/", "docs/"]);
     }
 
     #[test]
@@ -3032,7 +3117,7 @@ mod tests {
             rollup_list_page(rows(&["a", "a/", "a/b"]), "", Some("/"), false);
 
         assert_eq!(listed_keys(&contents), vec!["a"]);
-        assert_eq!(listed_prefixes(&prefixes), vec!["a/", "a/"]);
+        assert_eq!(listed_prefixes(&prefixes), vec!["a/"]);
     }
 
     fn copy_req(bucket: &str, key: &str, src_key: &str) -> S3Request<CopyObjectInput> {
@@ -3522,7 +3607,7 @@ mod tests {
             rollup_list_page(rows(&["p/a/1", "p/a/2", "p/b"]), "p/", Some("/"), false);
 
         assert_eq!(listed_keys(&contents), vec!["p/b"]);
-        assert_eq!(listed_prefixes(&prefixes), vec!["p/a/", "p/a/"]);
+        assert_eq!(listed_prefixes(&prefixes), vec!["p/a/"]);
     }
 
     #[test]

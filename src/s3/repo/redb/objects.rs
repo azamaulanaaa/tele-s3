@@ -542,6 +542,12 @@ impl Repository {
                         Bound::Included((bucket.as_str(), prefix.as_deref().unwrap_or_default()))
                     }
                 };
+                let marker_prefix = match (marker.as_deref(), delimiter.as_deref()) {
+                    (Some(marker), Some(delimiter)) => {
+                        common_prefix_for(marker, prefix.as_deref().unwrap_or_default(), delimiter)
+                    }
+                    _ => None,
+                };
                 let mut rows = Vec::new();
                 let mut rolled: HashSet<String> = HashSet::new();
 
@@ -571,9 +577,13 @@ impl Repository {
                     if let Some(delimiter) = delimiter.as_deref()
                         && let Some(common) =
                             common_prefix_for(key, prefix.as_deref().unwrap_or_default(), delimiter)
-                        && !rolled.insert(common)
                     {
-                        continue;
+                        if marker_prefix.as_deref() == Some(common.as_str()) {
+                            continue;
+                        }
+                        if !rolled.insert(common) {
+                            continue;
+                        }
                     }
 
                     rows.push(ObjectListRow {
