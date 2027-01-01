@@ -5,8 +5,9 @@ use aws_sdk_s3::{
     error::ProvideErrorMetadata,
     primitives::ByteStream,
     types::{
-        BucketLocationConstraint, BucketVersioningStatus, CompletedMultipartUpload, CompletedPart,
-        CreateBucketConfiguration, Delete, ObjectIdentifier, Tag, Tagging, VersioningConfiguration,
+        BucketLocationConstraint, BucketVersioningStatus, ChecksumMode, CompletedMultipartUpload,
+        CompletedPart, CreateBucketConfiguration, Delete, ObjectIdentifier, Tag, Tagging,
+        VersioningConfiguration,
     },
 };
 use config::{REGION, config};
@@ -2640,6 +2641,7 @@ async fn test_checksum_echo() -> anyhow::Result<()> {
         .head_object()
         .bucket(bucket_name)
         .key("with-checksum")
+        .checksum_mode(ChecksumMode::Enabled)
         .send()
         .await
         .context("head object")?;
@@ -2663,6 +2665,7 @@ async fn test_checksum_echo() -> anyhow::Result<()> {
         .get_object()
         .bucket(bucket_name)
         .key("with-checksum")
+        .checksum_mode(ChecksumMode::Enabled)
         .send()
         .await
         .context("get object")?;
@@ -2684,6 +2687,7 @@ async fn test_checksum_echo() -> anyhow::Result<()> {
         .head_object()
         .bucket(bucket_name)
         .key("copied")
+        .checksum_mode(ChecksumMode::Enabled)
         .send()
         .await
         .context("head copied object")?;

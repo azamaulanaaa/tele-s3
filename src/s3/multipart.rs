@@ -9,11 +9,11 @@ use futures::io::AsyncReadExt;
 use s3s::{
     S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
     dto::{
-        AbortMultipartUploadInput, AbortMultipartUploadOutput, CompleteMultipartUploadInput,
-        CompleteMultipartUploadOutput, CopyPartResult, CopySource, CreateMultipartUploadInput,
-        CreateMultipartUploadOutput, ETag, ListMultipartUploadsInput, ListMultipartUploadsOutput,
-        ListPartsInput, ListPartsOutput, MultipartUpload, Part, UploadPartCopyInput,
-        UploadPartCopyOutput, UploadPartInput, UploadPartOutput,
+        AbortMultipartUploadInput, AbortMultipartUploadOutput, ChecksumAlgorithm, ChecksumType,
+        CompleteMultipartUploadInput, CompleteMultipartUploadOutput, CopyPartResult, CopySource,
+        CreateMultipartUploadInput, CreateMultipartUploadOutput, ETag, ListMultipartUploadsInput,
+        ListMultipartUploadsOutput, ListPartsInput, ListPartsOutput, MultipartUpload, Part,
+        UploadPartCopyInput, UploadPartCopyOutput, UploadPartInput, UploadPartOutput,
     },
 };
 use tracing::instrument;
@@ -38,6 +38,8 @@ const MIN_MULTIPART_PART_SIZE: u64 = 5 * 1024 * 1024;
 /// The largest part number S3 accepts.
 const MAX_PART_NUMBER: i32 = 10_000;
 
+type PartHashAndChecksums = (String, u32, u32, Vec<u8>, Vec<u8>);
+
 /// Reject a part number outside the S3 range.
 fn validate_part_number(part_number: i32) -> S3Result<()> {
     if (1..=MAX_PART_NUMBER).contains(&part_number) {
@@ -45,6 +47,179 @@ fn validate_part_number(part_number: i32) -> S3Result<()> {
     } else {
         Err(S3Error::new(S3ErrorCode::InvalidArgument))
     }
+}
+
+fn validate_checksum_algorithm(algorithm: Option<&str>) -> S3Result<()> {
+    let Some(algorithm) = algorithm else {
+        return Ok(());
+    };
+    if matches!(
+        algorithm.to_ascii_uppercase().as_str(),
+        "CRC32" | "CRC32C" | "SHA1" | "SHA256"
+    ) {
+        Ok(())
+    } else {
+        Err(S3Error::new(S3ErrorCode::InvalidArgument))
+    }
+}
+
+fn validate_checksum_type(checksum_type: Option<&str>) -> S3Result<()> {
+    let Some(checksum_type) = checksum_type else {
+        return Ok(());
+    };
+    if checksum_type.eq_ignore_ascii_case("COMPOSITE") {
+        Ok(())
+    } else {
+        Err(S3Error::new(S3ErrorCode::InvalidArgument))
+    }
+}
+
+fn checksum_key(algorithm: &str) -> Option<&'static str> {
+    match algorithm.to_ascii_uppercase().as_str() {
+        "CRC32" => Some("crc32"),
+        "CRC32C" => Some("crc32c"),
+        "SHA1" => Some("sha1"),
+        "SHA256" => Some("sha256"),
+        _ => None,
+    }
+}
+
+fn encode_checksum(bytes: &[u8]) -> String {
+    base64::prelude::BASE64_STANDARD.encode(bytes)
+}
+
+fn computed_checksum(
+    algorithm: &str,
+    crc32: u32,
+    crc32c: u32,
+    sha1: &[u8],
+    sha256: &[u8],
+) -> Option<String> {
+    match algorithm.to_ascii_uppercase().as_str() {
+        "CRC32" => Some(encode_checksum(&crc32.to_be_bytes())),
+        "CRC32C" => Some(encode_checksum(&crc32c.to_be_bytes())),
+        "SHA1" => Some(encode_checksum(sha1)),
+        "SHA256" => Some(encode_checksum(sha256)),
+        _ => None,
+    }
+}
+
+fn ensure_computed_checksum(
+    checksums: &mut serde_json::Value,
+    algorithm: &str,
+    crc32: u32,
+    crc32c: u32,
+    sha1: &[u8],
+    sha256: &[u8],
+) {
+    let Some(key) = checksum_key(algorithm) else {
+        return;
+    };
+    let Some(value) = computed_checksum(algorithm, crc32, crc32c, sha1, sha256) else {
+        return;
+    };
+    let Some(map) = checksums.as_object_mut() else {
+        return;
+    };
+    map.entry(key.to_string())
+        .or_insert(serde_json::Value::String(value));
+}
+
+fn composite_checksum(algorithm: &str, parts: &[MultipartUploadPart]) -> S3Result<Option<String>> {
+    let Some(key) = checksum_key(algorithm) else {
+        return Ok(None);
+    };
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut joined = Vec::new();
+    for part in parts {
+        let Some(value) = part.checksums.get(key).and_then(serde_json::Value::as_str) else {
+            return Ok(None);
+        };
+        let decoded = base64::prelude::BASE64_STANDARD
+            .decode(value.trim())
+            .map_err(S3Error::internal_error)?;
+        joined.extend_from_slice(&decoded);
+    }
+    let digest: Vec<u8> = match algorithm.to_ascii_uppercase().as_str() {
+        "CRC32" => {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&joined);
+            hasher.finalize().to_be_bytes().to_vec()
+        }
+        "CRC32C" => crc32c::crc32c_append(0, &joined).to_be_bytes().to_vec(),
+        "SHA1" => sha1::Sha1::digest(&joined).to_vec(),
+        "SHA256" => sha2::Sha256::digest(&joined).to_vec(),
+        _ => return Ok(None),
+    };
+    Ok(Some(format!(
+        "{}-{}",
+        encode_checksum(&digest),
+        parts.len()
+    )))
+}
+
+fn completed_object_checksums(
+    upload_algorithm: Option<&str>,
+    parts: &[MultipartUploadPart],
+) -> S3Result<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    let algorithms: Vec<&str> = match upload_algorithm {
+        Some(algorithm) => vec![algorithm],
+        None => vec!["CRC32", "CRC32C", "SHA1", "SHA256"],
+    };
+    for algorithm in algorithms {
+        if let Some(value) = composite_checksum(algorithm, parts)?
+            && let Some(key) = checksum_key(algorithm)
+        {
+            map.insert(key.to_string(), serde_json::Value::String(value));
+        }
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+fn validate_requested_part_checksums(
+    stored: &serde_json::Value,
+    requested: &ExpectedChecksums,
+) -> S3Result<()> {
+    let requested_json = requested.to_json()?;
+    let Some(requested_map) = requested_json.as_object() else {
+        return Ok(());
+    };
+    for (key, value) in requested_map {
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        let stored_value = stored.get(key).and_then(serde_json::Value::as_str);
+        if stored_value.map(str::trim) != Some(value.trim()) {
+            return Err(S3Error::new(S3ErrorCode::BadDigest));
+        }
+    }
+    Ok(())
+}
+
+fn validate_completion_checksums(
+    object_checksums: &serde_json::Value,
+    requested: &ExpectedChecksums,
+) -> S3Result<()> {
+    for (key, requested) in [
+        ("crc32", requested.crc32.as_deref()),
+        ("crc32c", requested.crc32c.as_deref()),
+        ("sha1", requested.sha1.as_deref()),
+        ("sha256", requested.sha256.as_deref()),
+    ] {
+        let Some(requested) = requested else {
+            continue;
+        };
+        let actual = object_checksums
+            .get(key)
+            .and_then(serde_json::Value::as_str);
+        if actual.map(str::trim) != Some(requested.trim()) {
+            return Err(S3Error::new(S3ErrorCode::BadDigest));
+        }
+    }
+    Ok(())
 }
 
 /// Check the S3 minimum part size rule.
@@ -82,6 +257,18 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<CreateMultipartUploadInput>,
     ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
+        validate_checksum_algorithm(
+            req.input
+                .checksum_algorithm
+                .as_ref()
+                .map(|algorithm| algorithm.as_str()),
+        )?;
+        validate_checksum_type(
+            req.input
+                .checksum_type
+                .as_ref()
+                .map(|checksum_type| checksum_type.as_str()),
+        )?;
         self.repo.get_bucket(&req.input.bucket).await?;
 
         let upload_id = uuid::Uuid::new_v4().to_string();
@@ -89,6 +276,16 @@ impl<B: Backend> TeleS3<B> {
         let content = BTreeMap::<i32, MultipartUploadPart>::new();
         let content_json = serde_json::to_value(&content).map_err(S3Error::internal_error)?;
         let tags = tagging_header_to_json(req.input.tagging.as_deref())?;
+        let checksum_algorithm = req
+            .input
+            .checksum_algorithm
+            .as_ref()
+            .map(|algorithm| algorithm.as_str().to_string());
+        let checksum_type = req
+            .input
+            .checksum_type
+            .as_ref()
+            .map(|checksum_type| checksum_type.as_str().to_string());
 
         self.repo
             .upsert_multipart_upload_state(MultipartUploadStateUpdate {
@@ -98,6 +295,8 @@ impl<B: Backend> TeleS3<B> {
                 content_type: req.input.content_type,
                 user_metadata: metadata_to_json(req.input.metadata.clone()),
                 tags,
+                checksum_algorithm: checksum_algorithm.clone(),
+                checksum_type: checksum_type.clone(),
                 content: content_json,
             })
             .await?;
@@ -106,6 +305,8 @@ impl<B: Backend> TeleS3<B> {
             bucket: Some(req.input.bucket),
             key: Some(req.input.key),
             upload_id: Some(upload_id),
+            checksum_algorithm: checksum_algorithm.map(ChecksumAlgorithm::from),
+            checksum_type: checksum_type.map(ChecksumType::from),
             ..Default::default()
         });
 
@@ -118,10 +319,17 @@ impl<B: Backend> TeleS3<B> {
         mut req: S3Request<UploadPartInput>,
     ) -> S3Result<S3Response<UploadPartOutput>> {
         validate_part_number(req.input.part_number)?;
-        let _model = self
+        let model = self
             .repo
             .get_multipart_upload_state(&req.input.bucket, &req.input.key, &req.input.upload_id)
             .await?;
+        if let (Some(requested), Some(stored)) = (
+            req.input.checksum_algorithm.as_ref().map(|a| a.as_str()),
+            model.checksum_algorithm.as_deref(),
+        ) && !requested.eq_ignore_ascii_case(stored)
+        {
+            return Err(S3Error::new(S3ErrorCode::BadDigest));
+        }
 
         let size = checked_content_length(req.input.content_length)?;
 
@@ -252,6 +460,24 @@ impl<B: Backend> TeleS3<B> {
 
         let blob_id = id.clone();
 
+        let mut checksums = expected_checksums.to_json()?;
+        if let Some(algorithm) = model.checksum_algorithm.as_deref().or(req
+            .input
+            .checksum_algorithm
+            .as_ref()
+            .map(|a| a.as_str()))
+        {
+            ensure_computed_checksum(
+                &mut checksums,
+                algorithm,
+                computed_crc32,
+                computed_crc32c,
+                &computed_sha1,
+                &computed_sha256,
+            );
+        }
+        let response_checksums = ExpectedChecksums::from_json(&checksums);
+
         let multipart_upload_part = MultipartUploadPart {
             hash: hex::encode(hash_md5),
             metadata_items: vec![MetadataItem {
@@ -259,6 +485,7 @@ impl<B: Backend> TeleS3<B> {
                 offset: 0,
                 size,
             }],
+            checksums,
         };
 
         let replaced = match self
@@ -295,10 +522,10 @@ impl<B: Backend> TeleS3<B> {
             e_tag: Some(ETag::Strong(multipart_upload_part.hash)),
             // Echo verified checksums back so SDKs can confirm the part
             // landed intact; unverified (absent) checksums stay absent.
-            checksum_crc32: expected_checksums.crc32,
-            checksum_crc32c: expected_checksums.crc32c,
-            checksum_sha1: expected_checksums.sha1,
-            checksum_sha256: expected_checksums.sha256,
+            checksum_crc32: response_checksums.crc32,
+            checksum_crc32c: response_checksums.crc32c,
+            checksum_sha1: response_checksums.sha1,
+            checksum_sha256: response_checksums.sha256,
             ..Default::default()
         });
 
@@ -320,6 +547,20 @@ impl<B: Backend> TeleS3<B> {
         // in cas_put_object at commit time.
         self.precondition_gate(&req.input.bucket, &req.input.key, &condition)
             .await?;
+        validate_checksum_type(
+            req.input
+                .checksum_type
+                .as_ref()
+                .map(|checksum_type| checksum_type.as_str()),
+        )?;
+
+        let requested_object_checksums = ExpectedChecksums::new(
+            req.input.checksum_crc32.clone(),
+            req.input.checksum_crc32c.clone(),
+            req.input.checksum_sha1.clone(),
+            req.input.checksum_sha256.clone(),
+        );
+        let requested_checksum_type = req.input.checksum_type.clone();
 
         let requested_parts = req
             .input
@@ -331,13 +572,22 @@ impl<B: Backend> TeleS3<B> {
             return Err(S3Error::new(S3ErrorCode::InvalidPart));
         }
 
-        let requested: Vec<(i32, Option<ETag>)> = requested_parts
+        let requested: Vec<(i32, Option<ETag>, ExpectedChecksums)> = requested_parts
             .into_iter()
             .map(|part| {
                 let part_number = part
                     .part_number
                     .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidPart))?;
-                Ok((part_number, part.e_tag))
+                Ok((
+                    part_number,
+                    part.e_tag,
+                    ExpectedChecksums::new(
+                        part.checksum_crc32,
+                        part.checksum_crc32c,
+                        part.checksum_sha1,
+                        part.checksum_sha256,
+                    ),
+                ))
             })
             .collect::<S3Result<Vec<_>>>()?;
         if requested.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
@@ -348,6 +598,15 @@ impl<B: Backend> TeleS3<B> {
             .repo
             .get_multipart_upload_state(&req.input.bucket, &req.input.key, &req.input.upload_id)
             .await?;
+        validate_checksum_type(model.checksum_type.as_deref())?;
+        validate_checksum_algorithm(model.checksum_algorithm.as_deref())?;
+        if let (Some(requested), Some(stored)) = (
+            requested_checksum_type.as_ref().map(|t| t.as_str()),
+            model.checksum_type.as_deref(),
+        ) && !requested.eq_ignore_ascii_case(stored)
+        {
+            return Err(S3Error::new(S3ErrorCode::BadDigest));
+        }
 
         // Keep the raw content so the commit below can prove the state did
         // not change while the object metadata was built.
@@ -357,7 +616,7 @@ impl<B: Backend> TeleS3<B> {
                 .map_err(S3Error::internal_error)?;
 
         let mut filtered_content = Vec::with_capacity(requested.len());
-        for (part_number, requested_etag) in &requested {
+        for (part_number, requested_etag, requested_checksums) in &requested {
             let part = content
                 .remove(part_number)
                 .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidPart))?;
@@ -367,6 +626,7 @@ impl<B: Backend> TeleS3<B> {
             if !etag_matches_hash(requested_etag, &part.hash) {
                 return Err(S3Error::new(S3ErrorCode::InvalidPart));
             }
+            validate_requested_part_checksums(&part.checksums, requested_checksums)?;
             filtered_content.push(part);
         }
 
@@ -374,7 +634,7 @@ impl<B: Backend> TeleS3<B> {
         // as PreconditionFailed, not as EntityTooSmall.
         let part_sizes: Vec<(i32, u64)> = requested
             .iter()
-            .map(|(part_number, _)| *part_number)
+            .map(|(part_number, _, _)| *part_number)
             .zip(
                 filtered_content
                     .iter()
@@ -434,13 +694,17 @@ impl<B: Backend> TeleS3<B> {
                 .map(|i| i.id)
         }));
 
+        let object_checksums =
+            completed_object_checksums(model.checksum_algorithm.as_deref(), &filtered_content)?;
+        validate_completion_checksums(&object_checksums, &requested_object_checksums)?;
+
         let data = ObjectWrite {
             size,
             content_type: model.content_type,
             etag: etag.clone(),
             content: metadata_json,
             user_metadata: model.user_metadata,
-            checksums: serde_json::json!({}),
+            checksums: object_checksums.clone(),
             // Pre-tag uploads store NULL; they had no tag support.
             tags: model.tags.clone().unwrap_or(serde_json::json!([])),
         };
@@ -469,12 +733,18 @@ impl<B: Backend> TeleS3<B> {
             .await;
 
         let response_version_id = if versioned { Some(version_id) } else { None };
+        let response_checksums = ExpectedChecksums::from_json(&object_checksums);
 
         let res = S3Response::new(CompleteMultipartUploadOutput {
             bucket: Some(req.input.bucket),
             key: Some(req.input.key),
             e_tag: etag.map(ETag::Strong),
             version_id: response_version_id,
+            checksum_crc32: response_checksums.crc32,
+            checksum_crc32c: response_checksums.crc32c,
+            checksum_sha1: response_checksums.sha1,
+            checksum_sha256: response_checksums.sha256,
+            checksum_type: model.checksum_type.map(ChecksumType::from),
             ..Default::default()
         });
 
@@ -533,6 +803,8 @@ impl<B: Backend> TeleS3<B> {
             .get_multipart_upload_state(&req.input.bucket, &req.input.key, &req.input.upload_id)
             .await?;
 
+        let checksum_algorithm = model.checksum_algorithm.clone();
+        let checksum_type = model.checksum_type.clone();
         let content = serde_json::from_value::<BTreeMap<i32, MultipartUploadPart>>(model.content)
             .map_err(S3Error::internal_error)?;
 
@@ -544,13 +816,20 @@ impl<B: Backend> TeleS3<B> {
                     .part_number_marker
                     .is_none_or(|marker| *num > marker)
             })
-            .map(|(num, p)| Part {
-                part_number: Some(num),
-                size: Some(response_size(
-                    p.metadata_items.iter().map(|i| i.size).sum::<u64>(),
-                )),
-                e_tag: Some(ETag::Strong(p.hash)),
-                ..Default::default()
+            .map(|(num, p)| {
+                let checksums = ExpectedChecksums::from_json(&p.checksums);
+                Part {
+                    part_number: Some(num),
+                    size: Some(response_size(
+                        p.metadata_items.iter().map(|i| i.size).sum::<u64>(),
+                    )),
+                    e_tag: Some(ETag::Strong(p.hash)),
+                    checksum_crc32: checksums.crc32,
+                    checksum_crc32c: checksums.crc32c,
+                    checksum_sha1: checksums.sha1,
+                    checksum_sha256: checksums.sha256,
+                    ..Default::default()
+                }
             })
             .collect();
 
@@ -576,6 +855,8 @@ impl<B: Backend> TeleS3<B> {
             max_parts: req.input.max_parts,
             part_number_marker: req.input.part_number_marker,
             next_part_number_marker,
+            checksum_algorithm: checksum_algorithm.map(ChecksumAlgorithm::from),
+            checksum_type: checksum_type.map(ChecksumType::from),
             ..Default::default()
         });
 
@@ -641,7 +922,8 @@ impl<B: Backend> TeleS3<B> {
         req: S3Request<UploadPartCopyInput>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
         validate_part_number(req.input.part_number)?;
-        self.repo
+        let upload = self
+            .repo
             .get_multipart_upload_state(&req.input.bucket, &req.input.key, &req.input.upload_id)
             .await?;
 
@@ -766,7 +1048,7 @@ impl<B: Backend> TeleS3<B> {
         // keeps real ETags on every part and preserves the combined
         // multipart ETag algorithm. Each slice is already a (blob, offset,
         // length) triple, so one ranged backend read per slice suffices.
-        let part_hash_result: S3Result<String> = async {
+        let part_hash_result: S3Result<PartHashAndChecksums> = async {
             let reader_futures = part_items.iter().map(|item| {
                 self.backend
                     .read(item.id.clone(), item.offset, Some(item.size))
@@ -780,12 +1062,14 @@ impl<B: Backend> TeleS3<B> {
                 .collect::<S3Result<Vec<_>>>()?;
 
             let hasher_md5 = Arc::new(Mutex::new(md5::Md5::new()));
-            {
+            let state = Arc::new(Mutex::new(IntegrityDigests::default()));
+            let computed = {
                 // Hashed in fixed-size scratch buffers so the whole part is
                 // never held in memory at once.
                 let chain_readers = ChainReaders::from_vec(readers);
+                let integrity_reader = IntegrityReader::new(chain_readers, state.clone());
                 let mut reader_with_hasher =
-                    ReaderWithHasher::new(chain_readers, hasher_md5.clone());
+                    ReaderWithHasher::new(integrity_reader, hasher_md5.clone());
 
                 let mut scratch = vec![0u8; 64 * 1024];
                 loop {
@@ -797,29 +1081,60 @@ impl<B: Backend> TeleS3<B> {
                         break;
                     }
                 }
-            }
+
+                let guard = state
+                    .lock()
+                    .map_err(|_| S3Error::new(S3ErrorCode::InternalError))?;
+                (
+                    guard.finalize_crc32(),
+                    guard.finalize_crc32c(),
+                    guard.finalize_sha1(),
+                    guard.finalize_sha256(),
+                )
+            };
 
             let hash_md5 = hasher_md5
                 .lock()
                 .map_err(|_| S3Error::new(S3ErrorCode::InternalError))?
                 .finalize_reset();
 
-            Ok(hex::encode(hash_md5))
+            Ok((
+                hex::encode(hash_md5),
+                computed.0,
+                computed.1,
+                computed.2,
+                computed.3,
+            ))
         }
         .await;
 
-        let part_hash = match part_hash_result {
-            Ok(hash) => hash,
-            Err(e) => {
-                let ids: Vec<String> = acquire_items.iter().map(|(id, _)| id.clone()).collect();
-                self.release_blobs(ids).await?;
-                return Err(e);
-            }
-        };
+        let (part_hash, computed_crc32, computed_crc32c, computed_sha1, computed_sha256) =
+            match part_hash_result {
+                Ok(values) => values,
+                Err(e) => {
+                    let ids: Vec<String> = acquire_items.iter().map(|(id, _)| id.clone()).collect();
+                    self.release_blobs(ids).await?;
+                    return Err(e);
+                }
+            };
+
+        let mut checksums = serde_json::json!({});
+        if let Some(algorithm) = upload.checksum_algorithm.as_deref() {
+            ensure_computed_checksum(
+                &mut checksums,
+                algorithm,
+                computed_crc32,
+                computed_crc32c,
+                &computed_sha1,
+                &computed_sha256,
+            );
+        }
+        let response_checksums = ExpectedChecksums::from_json(&checksums);
 
         let multipart_upload_part = MultipartUploadPart {
             hash: part_hash.clone(),
             metadata_items: part_items,
+            checksums,
         };
 
         let replaced = match self
@@ -850,6 +1165,10 @@ impl<B: Backend> TeleS3<B> {
             copy_part_result: Some(CopyPartResult {
                 e_tag: Some(ETag::Strong(part_hash)),
                 last_modified: Some(chrono_to_timestamp(chrono::Local::now().to_utc())),
+                checksum_crc32: response_checksums.crc32,
+                checksum_crc32c: response_checksums.crc32c,
+                checksum_sha1: response_checksums.sha1,
+                checksum_sha256: response_checksums.sha256,
                 ..Default::default()
             }),
             ..Default::default()
@@ -940,6 +1259,8 @@ mod tests {
                 content_type: None,
                 user_metadata: serde_json::json!({}),
                 tags: serde_json::json!([]),
+                checksum_algorithm: None,
+                checksum_type: None,
                 content: serde_json::json!({}),
             })
             .await
@@ -963,6 +1284,8 @@ mod tests {
                 content_type: None,
                 user_metadata: serde_json::json!({}),
                 tags: serde_json::json!([]),
+                checksum_algorithm: None,
+                checksum_type: None,
                 content: serde_json::json!({}),
             })
             .await
@@ -1728,6 +2051,8 @@ mod tests {
                 content_type: None,
                 user_metadata: serde_json::json!({}),
                 tags: serde_json::json!([]),
+                checksum_algorithm: None,
+                checksum_type: None,
                 content: serde_json::json!({}),
             })
             .await
@@ -1832,6 +2157,178 @@ mod tests {
             rows[0].blob_id.is_some(),
             "a resolved intent must record the blob id: {rows:?}"
         );
+    }
+
+    fn create_upload_req(algorithm: Option<&str>) -> S3Request<CreateMultipartUploadInput> {
+        S3Request {
+            input: CreateMultipartUploadInput {
+                bucket: "b".to_string(),
+                key: "k".to_string(),
+                checksum_algorithm: algorithm.map(|name| ChecksumAlgorithm::from(name.to_string())),
+                ..Default::default()
+            },
+            method: http::Method::POST,
+            uri: "/b/k".parse().expect("uri"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::default(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    fn crc32_checksum(bytes: &[u8]) -> String {
+        base64::prelude::BASE64_STANDARD.encode(crc32fast::hash(bytes).to_be_bytes())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn create_with_checksum_algorithm_stores_it() {
+        let (svc, _upload_id) = test_service_with_upload().await;
+        let res = svc
+            .create_multipart_upload_inner(create_upload_req(Some("SHA256")))
+            .await
+            .expect("create upload with checksum algorithm");
+        assert_eq!(
+            res.output.checksum_algorithm.as_ref().map(|a| a.as_str()),
+            Some("SHA256")
+        );
+        let upload_id = res.output.upload_id.expect("upload id");
+        let state = svc
+            .repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("state");
+        assert_eq!(state.checksum_algorithm.as_deref(), Some("SHA256"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn part_checksum_is_stored_listed_and_completed() {
+        let (svc, _upload_id) = test_service_with_upload().await;
+        let res = svc
+            .create_multipart_upload_inner(create_upload_req(Some("CRC32")))
+            .await
+            .expect("create upload");
+        let upload_id = res.output.upload_id.expect("upload id");
+        let part_checksum = crc32_checksum(b"x");
+
+        let res = svc
+            .upload_part_inner(upload_part_with_crc32_req(&upload_id, &part_checksum))
+            .await
+            .expect("upload part");
+        assert_eq!(
+            res.output.checksum_crc32.as_deref(),
+            Some(part_checksum.as_str())
+        );
+
+        let parts = svc
+            .list_parts_inner(list_parts_req(&upload_id, None))
+            .await
+            .expect("list parts");
+        let listed = parts.output.parts.expect("parts");
+        assert_eq!(
+            listed[0].checksum_crc32.as_deref(),
+            Some(part_checksum.as_str())
+        );
+
+        let mut complete = complete_upload_req(&upload_id);
+        complete
+            .input
+            .multipart_upload
+            .as_mut()
+            .expect("upload")
+            .parts
+            .as_mut()
+            .expect("parts")[0]
+            .checksum_crc32 = Some(part_checksum.clone());
+        let completed = svc
+            .complete_multipart_upload_inner(complete)
+            .await
+            .expect("complete");
+        let composite = completed
+            .output
+            .checksum_crc32
+            .clone()
+            .expect("completion checksum");
+        let object = svc.repo.get_object("b", "k").await.expect("object");
+        assert_eq!(
+            object
+                .checksums
+                .get("crc32")
+                .and_then(serde_json::Value::as_str),
+            Some(composite.as_str())
+        );
+        assert!(composite.ends_with("-1"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn multipart_rejects_full_object_and_unsupported_checksum_settings() {
+        let (svc, _upload_id) = test_service_with_upload().await;
+        let mut full_object = create_upload_req(Some("SHA256"));
+        full_object.input.checksum_type =
+            Some(ChecksumType::from_static(ChecksumType::FULL_OBJECT));
+        let err = svc
+            .create_multipart_upload_inner(full_object)
+            .await
+            .expect_err("full-object checksum mode is unsupported");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+
+        let mut unsupported = create_upload_req(Some("MD5"));
+        unsupported.input.checksum_algorithm =
+            Some(ChecksumAlgorithm::from_static(ChecksumAlgorithm::MD5));
+        let err = svc
+            .create_multipart_upload_inner(unsupported)
+            .await
+            .expect_err("unsupported checksum algorithm must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+
+        let (svc, upload_id) = test_service_with_upload().await;
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("upload part");
+        let mut complete = complete_upload_req(&upload_id);
+        complete.input.checksum_type = Some(ChecksumType::from_static(ChecksumType::FULL_OBJECT));
+        let err = svc
+            .complete_multipart_upload_inner(complete)
+            .await
+            .expect_err("full-object completion checksum mode is unsupported");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+        svc.repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("upload survives rejected completion");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn complete_rejects_a_mismatching_part_checksum() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("upload part");
+
+        let mut complete = complete_upload_req(&upload_id);
+        complete
+            .input
+            .multipart_upload
+            .as_mut()
+            .expect("upload")
+            .parts
+            .as_mut()
+            .expect("parts")[0]
+            .checksum_crc32 = Some("AAAAAA==".to_string());
+        let err = svc
+            .complete_multipart_upload_inner(complete)
+            .await
+            .expect_err("mismatching completion checksum must fail");
+        assert_eq!(*err.code(), S3ErrorCode::BadDigest);
+        svc.repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("upload stays for retry");
     }
 
     #[tokio::test]

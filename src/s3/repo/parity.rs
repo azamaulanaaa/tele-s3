@@ -154,6 +154,8 @@ async fn delete_bucket_is_atomic_and_reports_missing_or_nonempty() {
             content_type: None,
             user_metadata: serde_json::json!({}),
             tags: serde_json::json!([]),
+            checksum_algorithm: None,
+            checksum_type: None,
             content: serde_json::json!({}),
         })
         .await
@@ -1034,10 +1036,22 @@ async fn complete_multipart_upload_releases_transaction_blob_ids() {
             content_type: None,
             user_metadata: serde_json::json!({}),
             tags: serde_json::json!([]),
+            checksum_algorithm: Some("SHA256".into()),
+            checksum_type: Some("COMPOSITE".into()),
             content: upload_content.clone(),
         })
         .await
         .expect("create upload");
+        let state = repo
+            .get_multipart_upload_state("b", "k", "u1")
+            .await
+            .expect("state");
+        assert_eq!(
+            state.checksum_algorithm.as_deref(),
+            Some("SHA256"),
+            "{name}"
+        );
+        assert_eq!(state.checksum_type.as_deref(), Some("COMPOSITE"), "{name}");
 
         let mut data = write("e2");
         data.content = content_for("part-1");
@@ -1095,6 +1109,8 @@ async fn multipart_stale_complete_keeps_current_state_across_backends() {
             content_type: None,
             user_metadata: serde_json::json!({}),
             tags: serde_json::json!([]),
+            checksum_algorithm: None,
+            checksum_type: None,
             content: current_content.clone(),
         })
         .await
@@ -1169,6 +1185,8 @@ async fn multipart_complete_and_abort_match_across_backends() {
             content_type: None,
             user_metadata: serde_json::json!({}),
             tags: serde_json::json!([]),
+            checksum_algorithm: None,
+            checksum_type: None,
             content: upload_content.clone(),
         })
         .await
@@ -1230,6 +1248,8 @@ async fn multipart_complete_and_abort_match_across_backends() {
             content_type: None,
             user_metadata: serde_json::json!({}),
             tags: serde_json::json!([]),
+            checksum_algorithm: None,
+            checksum_type: None,
             content: content_for("part-2"),
         })
         .await

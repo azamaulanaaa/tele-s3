@@ -39,6 +39,8 @@ impl Repository {
             content_type,
             user_metadata,
             tags,
+            checksum_algorithm,
+            checksum_type,
             content,
         } = update;
 
@@ -52,6 +54,8 @@ impl Repository {
                         Some(mut row) => {
                             row.content_type = content_type;
                             row.tags = Some(tags);
+                            row.checksum_algorithm = checksum_algorithm;
+                            row.checksum_type = checksum_type;
                             row.content = content;
                             row
                         }
@@ -62,6 +66,8 @@ impl Repository {
                             content_type,
                             user_metadata,
                             tags: Some(tags),
+                            checksum_algorithm,
+                            checksum_type,
                             content,
                         },
                     };
@@ -590,6 +596,8 @@ mod tests {
                     content_type: None,
                     user_metadata: serde_json::json!({}),
                     tags: serde_json::json!([]),
+                    checksum_algorithm: None,
+                    checksum_type: None,
                     content: serde_json::json!({"part": i}),
                 })
                 .await

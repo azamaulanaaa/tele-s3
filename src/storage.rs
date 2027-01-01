@@ -144,6 +144,12 @@ pub(crate) struct MultipartUploadRow {
     pub user_metadata: serde_json::Value,
     /// Tag set captured at creation.
     pub tags: Option<serde_json::Value>,
+    /// Checksum algorithm captured at creation.
+    #[serde(default)]
+    pub checksum_algorithm: Option<String>,
+    /// Checksum mode captured at creation.
+    #[serde(default)]
+    pub checksum_type: Option<String>,
     /// Part layout document.
     pub content: serde_json::Value,
 }

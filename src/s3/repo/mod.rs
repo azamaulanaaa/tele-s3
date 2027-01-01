@@ -71,6 +71,8 @@ pub(crate) struct MultipartUploadStateUpdate {
     pub(crate) user_metadata: serde_json::Value,
     /// Object tag-set as a JSON array of {key, value}. Empty array when none.
     pub(crate) tags: serde_json::Value,
+    pub(crate) checksum_algorithm: Option<String>,
+    pub(crate) checksum_type: Option<String>,
     pub(crate) content: serde_json::Value,
 }
 

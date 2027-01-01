@@ -17,6 +17,10 @@ pub(crate) struct Model {
     /// The tag set captured at `CreateMultipartUpload`. It is `[]` when
     /// none exists. The code replays it onto the completed object.
     pub tags: Option<serde_json::Value>,
+    /// Checksum algorithm captured at creation.
+    pub checksum_algorithm: Option<String>,
+    /// Checksum mode captured at creation.
+    pub checksum_type: Option<String>,
     pub content: serde_json::Value,
 }
 

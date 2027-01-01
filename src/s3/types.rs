@@ -28,4 +28,7 @@ pub(crate) struct MultipartUploadPart {
     // back once to hash it, so every part carries a real digest.
     pub(crate) hash: String,
     pub(crate) metadata_items: Vec<MetadataItem>,
+    /// Verified or computed checksums of the part, keyed by algorithm name.
+    #[serde(default)]
+    pub(crate) checksums: serde_json::Value,
 }

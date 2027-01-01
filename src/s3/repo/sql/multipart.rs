@@ -58,6 +58,8 @@ impl Repository {
             content_type,
             user_metadata,
             tags,
+            checksum_algorithm,
+            checksum_type,
             content,
         } = update;
 
@@ -77,6 +79,8 @@ impl Repository {
                 content_type: Set(content_type),
                 user_metadata: Set(user_metadata),
                 tags: Set(Some(tags)),
+                checksum_algorithm: Set(checksum_algorithm),
+                checksum_type: Set(checksum_type),
                 content: Set(content),
             };
 
@@ -90,6 +94,8 @@ impl Repository {
                     .update_columns([
                         entity::multipart_upload_state::Column::ContentType,
                         entity::multipart_upload_state::Column::Tags,
+                        entity::multipart_upload_state::Column::ChecksumAlgorithm,
+                        entity::multipart_upload_state::Column::ChecksumType,
                         entity::multipart_upload_state::Column::Content,
                     ])
                     .to_owned(),

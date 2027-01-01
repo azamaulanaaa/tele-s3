@@ -393,6 +393,8 @@ mod tests {
                 content_type: None,
                 user_metadata: serde_json::json!({}),
                 tags: serde_json::json!([]),
+                checksum_algorithm: None,
+                checksum_type: None,
                 content: serde_json::json!({}),
             })
             .await

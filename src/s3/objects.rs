@@ -703,7 +703,16 @@ impl<B: Backend> TeleS3<B> {
         let body = StreamingBlob::wrap(chain_readers);
 
         let object_metadata = json_to_metadata(&model.user_metadata);
-        let stored_checksums = ExpectedChecksums::from_json(&model.checksums);
+        let checksum_mode_enabled = req
+            .input
+            .checksum_mode
+            .as_ref()
+            .is_some_and(|mode| mode.as_str() == s3s::dto::ChecksumMode::ENABLED);
+        let stored_checksums = if checksum_mode_enabled && content_range.is_none() {
+            ExpectedChecksums::from_json(&model.checksums)
+        } else {
+            ExpectedChecksums::default()
+        };
 
         let versioning = self.repo.get_bucket_versioning(&req.input.bucket).await?;
         let response_version_id = if versioning.is_some() {
@@ -753,7 +762,16 @@ impl<B: Backend> TeleS3<B> {
             req.input.if_unmodified_since.as_ref(),
         )?;
 
-        let stored_checksums = ExpectedChecksums::from_json(&model.checksums);
+        let checksum_mode_enabled = req
+            .input
+            .checksum_mode
+            .as_ref()
+            .is_some_and(|mode| mode.as_str() == s3s::dto::ChecksumMode::ENABLED);
+        let stored_checksums = if checksum_mode_enabled {
+            ExpectedChecksums::from_json(&model.checksums)
+        } else {
+            ExpectedChecksums::default()
+        };
 
         let versioning = self.repo.get_bucket_versioning(&req.input.bucket).await?;
         let response_version_id = if versioning.is_some() {
@@ -1755,6 +1773,76 @@ mod tests {
         let mut body = Vec::new();
         reader.read_to_end(&mut body).await.expect("read body");
         assert_eq!(body, b"0123456789", "the body holds the full object");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn checksum_fields_require_checksum_mode_and_skip_ranges() {
+        let svc = ranged_get_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        let body = b"0123456789";
+        let checksum = base64::prelude::BASE64_STANDARD.encode(crc32fast::hash(body).to_be_bytes());
+        svc.put_object_inner(put_body_with_crc32_req("b", "k", body.to_vec(), &checksum))
+            .await
+            .expect("put object");
+
+        let res = svc
+            .get_object_inner(get_req("b", "k", None))
+            .await
+            .expect("get without checksum mode");
+        assert_eq!(res.output.checksum_crc32, None);
+
+        let mut req = get_req("b", "k", None);
+        req.input.checksum_mode = Some(s3s::dto::ChecksumMode::from_static(
+            s3s::dto::ChecksumMode::ENABLED,
+        ));
+        let res = svc
+            .get_object_inner(req)
+            .await
+            .expect("get with checksum mode");
+        assert_eq!(
+            res.output.checksum_crc32.as_deref(),
+            Some(checksum.as_str())
+        );
+
+        let res = svc
+            .head_object_inner(head_req("b", "k", None))
+            .await
+            .expect("head without checksum mode");
+        assert_eq!(res.output.checksum_crc32, None);
+
+        let mut req = head_req("b", "k", None);
+        req.input.checksum_mode = Some(s3s::dto::ChecksumMode::from_static(
+            s3s::dto::ChecksumMode::ENABLED,
+        ));
+        let res = svc
+            .head_object_inner(req)
+            .await
+            .expect("head with checksum mode");
+        assert_eq!(
+            res.output.checksum_crc32.as_deref(),
+            Some(checksum.as_str())
+        );
+
+        let mut ranged = get_req("b", "k", None);
+        ranged.input.checksum_mode = Some(s3s::dto::ChecksumMode::from_static(
+            s3s::dto::ChecksumMode::ENABLED,
+        ));
+        ranged.input.range = Some(s3s::dto::Range::Int {
+            first: 2,
+            last: Some(5),
+        });
+        let res = svc
+            .get_object_inner(ranged)
+            .await
+            .expect("ranged get with checksum mode");
+        assert_eq!(res.output.checksum_crc32, None);
+        assert_eq!(res.output.checksum_crc32c, None);
+        assert_eq!(res.output.checksum_sha1, None);
+        assert_eq!(res.output.checksum_sha256, None);
     }
 
     /// An unsatisfiable range still returns `InvalidRange`.
