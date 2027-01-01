@@ -41,6 +41,21 @@ pub(crate) struct ObjectWrite {
     pub tags: serde_json::Value,
 }
 
+/// Return blob ids stored in an object content document.
+pub(crate) fn object_blob_ids_from_content(content: &serde_json::Value) -> Vec<String> {
+    content
+        .get("item")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 /// Field bundle for writing an in-progress multipart upload's state row.
 ///
 /// Three of these are positional JSON payloads, so a swapped pair would
@@ -70,8 +85,7 @@ pub(crate) struct MultipartCompletion {
     pub(crate) expected_content: serde_json::Value,
     pub(crate) data: ObjectWrite,
     pub(crate) condition: PutCondition,
-    /// Parts left out of the object and, for an unversioned bucket, the
-    /// object it replaces.
+    /// Parts left out of the completed object.
     pub(crate) release_ids: Vec<String>,
 }
 
@@ -241,7 +255,7 @@ impl Repository {
         key: String,
         data: ObjectWrite,
         condition: PutCondition,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         match self {
             Self::Redb(repo) => repo.cas_put_object(bucket, key, data, condition).await,
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -258,7 +272,7 @@ impl Repository {
         key: String,
         data: ObjectWrite,
         condition: PutCondition,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         match self {
             Self::Redb(repo) => {
                 repo.publish_object_with_new_blob(blob_id, publish_id, bucket, key, data, condition)
@@ -321,7 +335,7 @@ impl Repository {
         bucket: String,
         key: String,
         data: ObjectWrite,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         match self {
             Self::Redb(repo) => repo.upsert_object(bucket, key, data).await,
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -734,7 +748,7 @@ impl Repository {
     pub(crate) async fn complete_multipart_upload(
         &self,
         completion: MultipartCompletion,
-    ) -> S3Result<(String, Vec<String>)> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         match self {
             Self::Redb(repo) => repo.complete_multipart_upload(completion).await,
             #[cfg(any(feature = "sqlite", feature = "postgres"))]

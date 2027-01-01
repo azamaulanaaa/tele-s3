@@ -287,7 +287,7 @@ impl Repository {
     pub(crate) async fn complete_multipart_upload(
         &self,
         completion: MultipartCompletion,
-    ) -> S3Result<(String, Vec<String>)> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         let MultipartCompletion {
             bucket,
             key,
@@ -302,7 +302,7 @@ impl Repository {
             .await
             .map_err(S3Error::internal_error)?;
 
-        let result: S3Result<(String, Vec<String>)> = async {
+        let result: S3Result<(String, Vec<String>, bool)> = async {
             let model = entity::multipart_upload_state::Entity::find_by_id((
                 bucket.clone(),
                 key.clone(),
@@ -317,7 +317,7 @@ impl Repository {
                 return Err(S3Error::new(S3ErrorCode::InternalError));
             }
 
-            let version_id = self
+            let (version_id, removed_ids, versioned) = self
                 .cas_put_object_txn(&txn, bucket, key, data, condition)
                 .await?;
 
@@ -334,16 +334,18 @@ impl Repository {
                 return Err(S3Error::new(S3ErrorCode::InternalError));
             }
 
-            let released = Self::release_blob_refs_on(&txn, &release_ids).await?;
+            let mut all_release_ids = release_ids;
+            all_release_ids.extend(removed_ids);
+            let released = Self::release_blob_refs_on(&txn, &all_release_ids).await?;
 
-            Ok((version_id, released))
+            Ok((version_id, released, versioned))
         }
         .await;
 
         match result {
-            Ok((version_id, released)) => {
+            Ok((version_id, released, versioned)) => {
                 txn.commit().await.map_err(S3Error::internal_error)?;
-                Ok((version_id, released))
+                Ok((version_id, released, versioned))
             }
             Err(err) => {
                 txn.rollback().await.map_err(S3Error::internal_error)?;

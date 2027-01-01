@@ -410,30 +410,10 @@ impl<B: Backend> TeleS3<B> {
             Some(format!("{hash_md5}-{part_count}"))
         };
 
-        let versioning_status = self.repo.get_bucket_versioning(&req.input.bucket).await?;
-        let is_versioned = versioning_status.is_some();
-
-        // A multipart upload usually completes onto a key that does not exist
-        // yet, so absence is a silent no-op; a failed read must not be.
-        let previous_object = self
-            .overwritten_object(
-                &req.input.bucket,
-                &req.input.key,
-                versioning_status.as_deref(),
-            )
-            .await?;
-
         // References this completion retires: the parts left out of the
-        // object and, for a replaced row, the object it replaces. They are
-        // released in the same transaction as the object write.
-        let mut release_ids: Vec<String> = match previous_object {
-            Some(previous_object) => {
-                let metadata: Metadata = serde_json::from_value(previous_object.content)
-                    .map_err(S3Error::internal_error)?;
-                metadata.item.into_iter().map(|v| v.id).collect()
-            }
-            None => Vec::new(),
-        };
+        // object. The repository adds the replaced row's blob ids inside the
+        // completion transaction.
+        let mut release_ids: Vec<String> = Vec::new();
         release_ids.extend(content.into_values().flat_map(|multipart_upload_part| {
             multipart_upload_part
                 .metadata_items
@@ -456,7 +436,7 @@ impl<B: Backend> TeleS3<B> {
         // commit together. A failure at any step rolls all of them back, so
         // a completed object can never share its part references with a
         // state row that still owns them, and no old reference is lost.
-        let (version_id, released) = self
+        let (version_id, released, versioned) = self
             .repo
             .complete_multipart_upload(MultipartCompletion {
                 bucket: req.input.bucket.clone(),
@@ -472,9 +452,11 @@ impl<B: Backend> TeleS3<B> {
         // The bookkeeping is final. Remove the backend bytes of blobs whose
         // count reached zero; a backend failure leaves their rows for a
         // later retry.
-        self.release_blobs(released).await?;
+        if !released.is_empty() {
+            self.release_blobs(released).await?;
+        }
 
-        let response_version_id = if is_versioned { Some(version_id) } else { None };
+        let response_version_id = if versioned { Some(version_id) } else { None };
 
         let res = S3Response::new(CompleteMultipartUploadOutput {
             bucket: Some(req.input.bucket),
@@ -1110,46 +1092,11 @@ mod tests {
         svc.repo.redb_store().set_fault(Fault::StateDelete, false);
     }
 
-    /// Make `get_object` fail. Everything the completion path touches before
-    /// it keeps working. That includes the upload state and its parts.
-    async fn break_object_lookup<B: crate::backend::Backend>(svc: &TeleS3<B>) {
-        svc.repo.redb_store().set_fault(Fault::ObjectRead, true);
-    }
-
-    /// A failed read of the object being replaced must abort the completion. It
-    /// must not report success while it skips the blob release.
+    /// A key that holds no object is the normal outcome of a first completion.
+    /// It must stay a silent no-op.
     ///
-    /// Before the fix, this site read `if let Ok(model) = ...get_object(...)`.
-    /// A repository failure landed in the `else` arm. The previous object's
-    /// blob references were never released.
-    ///
-    /// This is the end-to-end contract check. It cannot isolate the lookup on
-    /// its own. `cas_put_object` writes the same object rows later in
-    /// the request. A fault injected at store level surfaces there too. See
-    /// `replaced_object_propagates_a_repository_read_failure` in `s3::objects`.
-    /// It pins the swallow against the shared helper both write paths evaluate.
-    #[tokio::test]
-    #[allow(clippy::expect_used)]
-    async fn complete_multipart_propagates_object_read_failure() {
-        let (svc, upload_id) = test_service_with_upload().await;
-        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
-            .await
-            .expect("upload part");
-        break_object_lookup(&svc).await;
-
-        let err = svc
-            .complete_multipart_upload_inner(complete_upload_req(&upload_id))
-            .await
-            .expect_err("a failed replaced-object read must not be swallowed");
-        assert_eq!(*err.code(), S3ErrorCode::InternalError);
-    }
-
-    /// The guard against over-correcting. A key that holds no object is the
-    /// normal outcome of a first completion. It must stay a silent no-op.
-    ///
-    /// `get_object` reports that absence as `Err(NoSuchKey)`. Propagating every
-    /// error would break completing an upload onto a fresh key. Only
-    /// `NoSuchKey` may be treated as absence.
+    /// Completion has no pre-read. The repository transaction returns no
+    /// replaced-row ids when the null row is absent.
     #[tokio::test]
     #[allow(clippy::expect_used)]
     async fn complete_multipart_onto_absent_key_is_not_an_error() {

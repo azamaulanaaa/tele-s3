@@ -356,27 +356,6 @@ impl<B: Backend> TeleS3<B> {
             serde_json::to_value(&content).map_err(S3Error::internal_error)?
         };
 
-        // Enabled versioning keeps old versions. Other modes replace the null
-        // row.
-        let versioning_status = self.repo.get_bucket_versioning(&req.input.bucket).await?;
-        let is_versioned = versioning_status.is_some();
-
-        let old_object = self
-            .overwritten_object(
-                &req.input.bucket,
-                &req.input.key,
-                versioning_status.as_deref(),
-            )
-            .await?;
-        let delete_old_future = match old_object {
-            Some(model) => {
-                let metadata: Metadata =
-                    serde_json::from_value(model.content).map_err(S3Error::internal_error)?;
-                Some(self.release_blobs(metadata.item.into_iter().map(|v| v.id).collect()))
-            }
-            None => None,
-        };
-
         let tags = tagging_header_to_json(req.input.tagging.as_deref())?;
 
         let data = ObjectWrite {
@@ -389,7 +368,7 @@ impl<B: Backend> TeleS3<B> {
             tags,
         };
 
-        let version_id = {
+        let (version_id, released, versioned) = {
             let bucket = req.input.bucket.clone();
             let key = req.input.key.clone();
 
@@ -420,7 +399,7 @@ impl<B: Backend> TeleS3<B> {
             };
 
             match result {
-                Ok(vid) => vid,
+                Ok(output) => output,
                 Err(err) => {
                     if let Some(id) = id {
                         let _ = self.discard_backend_blobs(vec![id]).await;
@@ -432,13 +411,13 @@ impl<B: Backend> TeleS3<B> {
             }
         };
 
-        if let Some(delete_old_future) = delete_old_future {
-            delete_old_future.await?;
+        if !released.is_empty() {
+            self.release_blobs(released).await?;
         }
 
         let stored_checksums = ExpectedChecksums::from_json(&checksums);
 
-        let response_version_id = if is_versioned { Some(version_id) } else { None };
+        let response_version_id = if versioned { Some(version_id) } else { None };
 
         let res = S3Response::new(PutObjectOutput {
             e_tag: etag.map(ETag::Strong),
@@ -452,46 +431,6 @@ impl<B: Backend> TeleS3<B> {
         });
 
         Ok(res)
-    }
-
-    /// Return the old object row that an overwrite removes.
-    ///
-    /// Enabled versioning keeps all old rows. Suspended versioning replaces
-    /// the `null` row. An unversioned bucket replaces the latest row. A
-    /// missing row or a delete marker releases nothing.
-    pub(super) async fn overwritten_object(
-        &self,
-        bucket: &str,
-        key: &str,
-        versioning_status: Option<&str>,
-    ) -> S3Result<Option<crate::storage::ObjectRow>> {
-        match versioning_status {
-            Some("Enabled") => Ok(None),
-            Some("Suspended") => match self.repo.get_object_version(bucket, key, "null").await {
-                Ok(model) if !model.is_delete_marker => Ok(Some(model)),
-                Ok(_) => Ok(None),
-                Err(err) if *err.code() == S3ErrorCode::NoSuchKey => Ok(None),
-                Err(err) => Err(err),
-            },
-            _ => self.replaced_object(bucket, key).await,
-        }
-    }
-
-    /// The latest object a copy is about to replace, or `None` when the destination key holds nothing to release.
-    ///
-    /// `get_object` reports absence as `Err(NoSuchKey)` rather than `Ok(None)`. "The key is empty" and "the read failed" arrive on the same error channel. Folding both into the old `if let Ok(..)` skipped the blob release on every repository failure. That leaked the previous object's blob references. Propagating both turns every copy onto a fresh key into a client-visible error.
-    ///
-    /// The code folds only `NoSuchKey` into `None`. Every other error propagates. The request aborts. Do NOT simplify this into a blanket `?`.
-    pub(crate) async fn replaced_object(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> S3Result<Option<crate::storage::ObjectRow>> {
-        match self.repo.get_object(bucket, key).await {
-            Ok(model) => Ok(Some(model)),
-            Err(err) if *err.code() == S3ErrorCode::NoSuchKey => Ok(None),
-            Err(err) => Err(err),
-        }
     }
 
     #[instrument(skip(self), err)]
@@ -549,29 +488,6 @@ impl<B: Backend> TeleS3<B> {
         let result: S3Result<S3Response<CopyObjectOutput>> = async {
             let content_json = serde_json::to_value(&metadata).map_err(S3Error::internal_error)?;
 
-            let versioning_status = self.repo.get_bucket_versioning(&req.input.bucket).await?;
-            let is_versioned = versioning_status.is_some();
-
-            // Absence is a normal outcome here (copying onto a key that does not
-            // exist yet) and must stay a silent no-op; a failed read must not.
-            let old_object = self
-                .overwritten_object(
-                    &req.input.bucket,
-                    &req.input.key,
-                    versioning_status.as_deref(),
-                )
-                .await?;
-
-            let delete_old_future = match old_object {
-                Some(old) => {
-                    let old_metadata: Metadata =
-                        serde_json::from_value(old.content).map_err(S3Error::internal_error)?;
-                    let ids: Vec<_> = old_metadata.item.into_iter().map(|v| v.id).collect();
-                    Some(self.release_blobs(ids))
-                }
-                None => None,
-            };
-
             let is_replace = req
                 .input
                 .metadata_directive
@@ -623,18 +539,18 @@ impl<B: Backend> TeleS3<B> {
                 tags,
             };
 
-            let version_id = self
+            let (version_id, released, versioned) = self
                 .repo
                 .upsert_object(req.input.bucket.clone(), req.input.key.clone(), data)
                 .await?;
             destination_committed = true;
             let destination_last_modified = chrono::Local::now().to_utc();
 
-            if let Some(delete_old_future) = delete_old_future {
-                delete_old_future.await?;
+            if !released.is_empty() {
+                self.release_blobs(released).await?;
             }
 
-            let response_version_id = if is_versioned { Some(version_id) } else { None };
+            let response_version_id = if versioned { Some(version_id) } else { None };
 
             let res = S3Response::new(CopyObjectOutput {
                 copy_object_result: Some(CopyObjectResult {
@@ -2403,7 +2319,7 @@ mod tests {
             serde_json::from_value(row.content.clone()).expect("valid metadata");
         let blob_id = metadata.item[0].id.clone();
 
-        let corrupt_version = svc
+        let (corrupt_version, _, _) = svc
             .repo
             .upsert_object(
                 "b".into(),
@@ -3084,30 +3000,6 @@ mod tests {
         assert_eq!(listed_prefixes(&prefixes), vec!["a/", "a/"]);
     }
 
-    async fn seed_unversioned_object(svc: &TeleS3<Memory<1, 1>>, bucket: &str, key: &str) {
-        svc.repo
-            .create_bucket(bucket.to_string(), None)
-            .await
-            .expect("create bucket");
-        svc.repo
-            .cas_put_object(
-                bucket.to_string(),
-                key.to_string(),
-                ObjectWrite {
-                    size: 0,
-                    content_type: None,
-                    etag: Some("e1".into()),
-                    content: serde_json::json!({"item": []}),
-                    user_metadata: serde_json::json!({}),
-                    checksums: serde_json::json!({}),
-                    tags: serde_json::json!([]),
-                },
-                super::super::repo::PutCondition::None,
-            )
-            .await
-            .expect("put object");
-    }
-
     fn copy_req(bucket: &str, key: &str, src_key: &str) -> S3Request<CopyObjectInput> {
         // `CopyObjectInput` has no `Default`, so build it through the dto
         // builder rather than spelling out all thirty optional fields.
@@ -3135,67 +3027,11 @@ mod tests {
         }
     }
 
-    /// A read failure on the object a copy is about to replace must abort the request. It must not silently skip releasing the old object's blobs.
-    ///
-    /// Before the fix this lookup read `else if let Ok(old) = ...get_object()`. A repository failure was indistinguishable from "there is nothing to replace". The old object's blob references were never released.
-    ///
-    /// The test asserts on `replaced_object` rather than on the whole request. An object-read fault cannot be isolated to this lookup. The copy's source read hits the object rows too. A failed read fails the request earlier no matter how this site is written. The helper is the exact expression both write paths evaluate. The end-to-end absence test below pins the branch that follows it.
-    #[tokio::test]
-    #[allow(clippy::expect_used)]
-    async fn replaced_object_propagates_a_repository_read_failure() {
-        let svc = test_service().await;
-        seed_unversioned_object(&svc, "b", "old").await;
-        svc.repo.redb_store().set_fault(Fault::ObjectRead, true);
-
-        let err = svc
-            .replaced_object("b", "old")
-            .await
-            .expect_err("a failed replaced-object read must not be swallowed");
-        assert_eq!(*err.code(), S3ErrorCode::InternalError);
-    }
-
-    /// The absent case, at both levels: a key with nothing to replace is `None` from the helper and a successful copy at request level.
-    ///
-    /// `get_object` signals absence as `Err(NoSuchKey)`. This guards against over-correcting the fix into a blanket `?` that would break copying onto a fresh key.
-    #[tokio::test]
-    #[allow(clippy::expect_used)]
-    async fn replaced_object_is_none_for_an_absent_key_and_copy_still_succeeds() {
-        let svc = test_service().await;
-        seed_unversioned_object(&svc, "b", "src").await;
-
-        assert!(
-            svc.replaced_object("b", "dst")
-                .await
-                .expect("an absent key is not an error")
-                .is_none()
-        );
-
-        let res = svc
-            .copy_object_inner(copy_req("b", "dst", "src"))
-            .await
-            .expect("copying onto a key that holds nothing is a normal first write");
-        assert!(
-            res.output.copy_object_result.is_some(),
-            "an embedded copy result marks a successful copy"
-        );
-
-        // The key now holds an object, so the same lookup reports it.
-        assert!(
-            svc.replaced_object("b", "dst")
-                .await
-                .expect("a present key is not an error")
-                .is_some()
-        );
-    }
-
     /// A failed copy releases the references it acquired on the source blobs.
     ///
     /// The copy acquires references before it writes the destination. A later
     /// failure must release those references. Otherwise the source blobs keep
     /// references no object owns.
-    ///
-    /// The test fails the versioning lookup after the acquire. It checks that
-    /// the source blob refcount stays the same.
     #[tokio::test]
     #[allow(clippy::expect_used)]
     async fn a_failed_copy_releases_the_acquired_blob_references() {
@@ -3236,15 +3072,15 @@ mod tests {
             .expect("read the refcount before the copy");
         assert_eq!(before, 1, "the source object owns one reference");
 
-        // BucketRead does not affect object reads. The copy reaches the
-        // acquire before the versioning lookup fails.
-        break_versioning_lookup(&svc).await;
+        let mut req = copy_req("b", "dst", "src");
+        req.input.tagging_directive = Some("REPLACE".to_string().into());
+        req.input.tagging = Some("no-equals-sign".to_string());
 
         let err = svc
-            .copy_object_inner(copy_req("b", "dst", "src"))
+            .copy_object_inner(req)
             .await
-            .expect_err("a failed versioning lookup must fail the copy");
-        assert_eq!(*err.code(), S3ErrorCode::InternalError);
+            .expect_err("an invalid tagging header must fail the copy");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
 
         let after = svc
             .repo

@@ -288,16 +288,16 @@ impl Repository {
         key: String,
         data: ObjectWrite,
         condition: PutCondition,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         self.store
             .run(move |db| {
                 let txn = db.begin_write().store()?;
 
                 let result = cas_put_object_txn(&txn, &bucket, &key, data, condition);
                 match result {
-                    Ok(version_id) => {
+                    Ok(output) => {
                         txn.commit().store()?;
-                        Ok(version_id)
+                        Ok(output)
                     }
                     Err(err) => Err(err),
                 }
@@ -318,7 +318,7 @@ impl Repository {
         key: String,
         data: ObjectWrite,
         condition: PutCondition,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         if publish_id.is_some() {
             self.inject(Fault::PublishIntentUpdate)?;
         }
@@ -331,7 +331,7 @@ impl Repository {
 
                 let result = (|| {
                     super::blobs::insert_blob_in_txn(&txn, &blob_id, blob_size)?;
-                    let version_id = cas_put_object_txn(&txn, &bucket, &key, data, condition)?;
+                    let output = cas_put_object_txn(&txn, &bucket, &key, data, condition)?;
 
                     if let Some(publish_id) = &publish_id {
                         super::blobs::resolve_publish_intent_in_txn(
@@ -341,13 +341,13 @@ impl Repository {
                         )?;
                     }
 
-                    Ok(version_id)
+                    Ok(output)
                 })();
 
                 match result {
-                    Ok(version_id) => {
+                    Ok(output) => {
                         txn.commit().store()?;
-                        Ok(version_id)
+                        Ok(output)
                     }
                     Err(err) => Err(err),
                 }
@@ -429,7 +429,7 @@ impl Repository {
         bucket: String,
         key: String,
         data: ObjectWrite,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         self.store
             .run(move |db| {
                 let txn = db.begin_write().store()?;
@@ -444,9 +444,9 @@ impl Repository {
                 let result = put_object_internal(&txn, &bucket, &key, data, versioning, now);
 
                 match result {
-                    Ok(version_id) => {
+                    Ok(output) => {
                         txn.commit().store()?;
-                        Ok(version_id)
+                        Ok(output)
                     }
                     Err(err) => Err(err),
                 }
@@ -724,7 +724,7 @@ pub(super) fn cas_put_object_txn(
     key: &str,
     data: ObjectWrite,
     condition: PutCondition,
-) -> S3Result<String> {
+) -> S3Result<(String, Vec<String>, bool)> {
     let versioning = {
         let buckets = txn.open_table(BUCKETS).store()?;
         bucket_row(&buckets, bucket)
@@ -776,6 +776,18 @@ pub(super) fn cas_put_object_txn(
     put_object_internal(txn, bucket, key, data, versioning, now)
 }
 
+fn removed_null_blob_ids(
+    txn: &WriteTransaction,
+    bucket: &str,
+    key: &str,
+) -> Result<Vec<String>, StoreError> {
+    let objects = txn.open_table(OBJECTS)?;
+    let Some(row) = object_row(&objects, bucket, key, "null")? else {
+        return Ok(Vec::new());
+    };
+    Ok(super::super::object_blob_ids_from_content(&row.content))
+}
+
 fn put_object_internal(
     txn: &WriteTransaction,
     bucket: &str,
@@ -783,7 +795,8 @@ fn put_object_internal(
     data: ObjectWrite,
     versioning: Option<String>,
     now: DateTime<Utc>,
-) -> S3Result<String> {
+) -> S3Result<(String, Vec<String>, bool)> {
+    let versioned = versioning.is_some();
     let size = Repository::checked_size(data.size)?;
     let make_row = |version_id: String| ObjectRow {
         bucket_id: bucket.to_owned(),
@@ -803,21 +816,23 @@ fn put_object_internal(
 
     match versioning.as_deref() {
         None => {
+            let removed_ids = removed_null_blob_ids(txn, bucket, key).store()?;
             let version_id = "null".to_owned();
             replace_object_row(txn, &make_row(version_id.clone())).store()?;
-            Ok(version_id)
+            Ok((version_id, removed_ids, versioned))
         }
         Some("Enabled") => {
             demote_latest(txn, bucket, key).store()?;
             let version_id = uuid::Uuid::new_v4().to_string();
             insert_object_row(txn, &make_row(version_id.clone())).store()?;
-            Ok(version_id)
+            Ok((version_id, Vec::new(), versioned))
         }
         Some(_) => {
+            let removed_ids = removed_null_blob_ids(txn, bucket, key).store()?;
             demote_latest(txn, bucket, key).store()?;
             let version_id = "null".to_owned();
             replace_object_row(txn, &make_row(version_id.clone())).store()?;
-            Ok(version_id)
+            Ok((version_id, removed_ids, versioned))
         }
     }
 }
@@ -1351,7 +1366,7 @@ mod tests {
             .await
             .expect("create bucket");
 
-        let version_id = repo
+        let (version_id, _, _) = repo
             .publish_object_with_new_blob(
                 "blob-1".into(),
                 None,

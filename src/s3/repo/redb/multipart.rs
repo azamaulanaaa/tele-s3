@@ -318,7 +318,7 @@ impl Repository {
     pub(crate) async fn complete_multipart_upload(
         &self,
         completion: MultipartCompletion,
-    ) -> S3Result<(String, Vec<String>)> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         self.inject(Fault::StateDelete)?;
         self.inject(Fault::BlobRelease)?;
         let MultipartCompletion {
@@ -345,7 +345,7 @@ impl Repository {
                         return Err(S3Error::new(S3ErrorCode::InternalError));
                     }
 
-                    let version_id =
+                    let (version_id, removed_ids, versioned) =
                         super::objects::cas_put_object_txn(&txn, &bucket, &key, data, condition)?;
 
                     {
@@ -358,9 +358,11 @@ impl Repository {
                         }
                     }
 
-                    let released = release_blob_refs_in_txn(&txn, &release_ids)?;
+                    let mut all_release_ids = release_ids;
+                    all_release_ids.extend(removed_ids);
+                    let released = release_blob_refs_in_txn(&txn, &all_release_ids)?;
 
-                    Ok((version_id, released))
+                    Ok((version_id, released, versioned))
                 })();
 
                 match result {

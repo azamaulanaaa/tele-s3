@@ -272,11 +272,11 @@ async fn versioning_and_delete_markers_match_across_backends() {
             .await
             .expect("enable versioning");
 
-        let first = repo
+        let (first, _, _) = repo
             .cas_put_object("b".into(), "k".into(), write("e1"), PutCondition::None)
             .await
             .expect("put 1");
-        let second = repo
+        let (second, _, _) = repo
             .cas_put_object("b".into(), "k".into(), write("e2"), PutCondition::None)
             .await
             .expect("put 2");
@@ -359,7 +359,7 @@ async fn suspended_delete_markers_match_across_backends() {
         repo.put_bucket_versioning("b", Some("Enabled".into()))
             .await
             .expect("enable versioning");
-        let numbered = repo
+        let (numbered, _, _) = repo
             .cas_put_object("b".into(), "k".into(), write("e1"), PutCondition::None)
             .await
             .expect("put numbered version");
@@ -367,7 +367,7 @@ async fn suspended_delete_markers_match_across_backends() {
         repo.put_bucket_versioning("b", Some("Suspended".into()))
             .await
             .expect("suspend versioning");
-        let null_version = repo
+        let (null_version, _, _) = repo
             .cas_put_object("b".into(), "k".into(), write("e2"), PutCondition::None)
             .await
             .expect("put null version");
@@ -610,6 +610,235 @@ async fn cas_conditions_match_across_backends() {
 }
 
 #[tokio::test]
+async fn object_overwrite_releases_transaction_removed_row_blobs() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        for id in [
+            "old",
+            "next",
+            "enabled-old",
+            "enabled-new",
+            "numbered",
+            "suspended-old",
+            "suspended-new",
+            "shared",
+            "race-a",
+            "race-b",
+        ] {
+            repo.register_new_blob(id.into(), 1)
+                .await
+                .expect("register blob");
+        }
+
+        let mut first = write("e1");
+        first.content = content_for("old");
+        let (_, released, versioned) = repo
+            .cas_put_object("b".into(), "k".into(), first, PutCondition::None)
+            .await
+            .expect("put first");
+        assert!(released.is_empty(), "{name}");
+        assert!(!versioned, "{name}");
+
+        let mut second = write("e2");
+        second.content = content_for("next");
+        let (_, released, versioned) = repo
+            .cas_put_object("b".into(), "k".into(), second, PutCondition::None)
+            .await
+            .expect("put second");
+        assert_eq!(released, ["old"], "{name}");
+        assert!(!versioned, "{name}");
+        repo.release_blob_refs(&released)
+            .await
+            .expect("release old blob");
+        assert_eq!(repo.blob_ref_count("old").await.expect("refs"), 0, "{name}");
+        assert_eq!(
+            repo.blob_ref_count("next").await.expect("refs"),
+            1,
+            "{name}"
+        );
+
+        repo.put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        let mut enabled_first = write("e1");
+        enabled_first.content = content_for("enabled-old");
+        let (_, released, versioned) = repo
+            .cas_put_object("b".into(), "ek".into(), enabled_first, PutCondition::None)
+            .await
+            .expect("put enabled first");
+        assert!(released.is_empty(), "{name}");
+        assert!(versioned, "{name}");
+        let mut enabled_second = write("e2");
+        enabled_second.content = content_for("enabled-new");
+        let (_, released, versioned) = repo
+            .cas_put_object("b".into(), "ek".into(), enabled_second, PutCondition::None)
+            .await
+            .expect("put enabled second");
+        assert!(released.is_empty(), "{name}");
+        assert!(versioned, "{name}");
+        assert_eq!(
+            repo.blob_ref_count("enabled-old").await.expect("refs"),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            repo.blob_ref_count("enabled-new").await.expect("refs"),
+            1,
+            "{name}"
+        );
+
+        let mut numbered = write("e1");
+        numbered.content = content_for("numbered");
+        let (_, released, versioned) = repo
+            .cas_put_object("b".into(), "sk".into(), numbered, PutCondition::None)
+            .await
+            .expect("put numbered version");
+        assert!(released.is_empty(), "{name}");
+        assert!(versioned, "{name}");
+
+        repo.put_bucket_versioning("b", Some("Suspended".into()))
+            .await
+            .expect("suspend versioning");
+        let mut suspended_old = write("e2");
+        suspended_old.content = content_for("suspended-old");
+        let (_, released, versioned) = repo
+            .cas_put_object("b".into(), "sk".into(), suspended_old, PutCondition::None)
+            .await
+            .expect("put suspended null");
+        assert!(released.is_empty(), "{name}");
+        assert!(versioned, "{name}");
+        let mut suspended_new = write("e3");
+        suspended_new.content = content_for("suspended-new");
+        let (_, released, versioned) = repo
+            .cas_put_object("b".into(), "sk".into(), suspended_new, PutCondition::None)
+            .await
+            .expect("replace suspended null");
+        assert_eq!(released, ["suspended-old"], "{name}");
+        assert!(versioned, "{name}");
+        assert_eq!(
+            repo.blob_ref_count("numbered").await.expect("refs"),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            repo.blob_ref_count("suspended-new").await.expect("refs"),
+            1,
+            "{name}"
+        );
+
+        let mut shared = write("e1");
+        shared.content = content_for("shared");
+        repo.cas_put_object("b".into(), "race".into(), shared, PutCondition::None)
+            .await
+            .expect("put shared");
+        let mut race_a = write("e2");
+        race_a.content = content_for("race-a");
+        let mut race_b = write("e3");
+        race_b.content = content_for("race-b");
+        let (a, b) = futures::future::join(
+            repo.cas_put_object("b".into(), "race".into(), race_a, PutCondition::None),
+            repo.cas_put_object("b".into(), "race".into(), race_b, PutCondition::None),
+        )
+        .await;
+        let mut all_released = a.expect("race a").1;
+        all_released.extend(b.expect("race b").1);
+        all_released.sort();
+        all_released.dedup();
+        assert_eq!(all_released.len(), 2, "{name}: {all_released:?}");
+        assert!(
+            all_released.iter().any(|id| id == "shared"),
+            "{name}: {all_released:?}"
+        );
+        for id in &all_released {
+            repo.release_blob_refs(std::slice::from_ref(id))
+                .await
+                .expect("release race blob");
+        }
+        assert_eq!(
+            repo.blob_ref_count("shared").await.expect("refs"),
+            0,
+            "{name}"
+        );
+        assert_eq!(
+            repo.blob_ref_count("race-a").await.expect("refs")
+                + repo.blob_ref_count("race-b").await.expect("refs"),
+            1,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn complete_multipart_upload_releases_transaction_blob_ids() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.register_new_blob("old".into(), 1)
+            .await
+            .expect("register old");
+        repo.register_new_blob("part-1".into(), 1)
+            .await
+            .expect("register part");
+        repo.register_new_blob("dropped".into(), 1)
+            .await
+            .expect("register dropped");
+
+        let mut existing = write("e1");
+        existing.content = content_for("old");
+        repo.cas_put_object("b".into(), "k".into(), existing, PutCondition::None)
+            .await
+            .expect("put existing");
+
+        let upload_content = serde_json::json!({
+            "1": {"hash": "d", "metadata_items": [{"id": "part-1", "offset": 0, "size": 1}]}
+        });
+        repo.upsert_multipart_upload_state(MultipartUploadStateUpdate {
+            bucket: "b".into(),
+            key: "k".into(),
+            upload_id: "u1".into(),
+            content_type: None,
+            user_metadata: serde_json::json!({}),
+            tags: serde_json::json!([]),
+            content: upload_content.clone(),
+        })
+        .await
+        .expect("create upload");
+
+        let mut data = write("e2");
+        data.content = content_for("part-1");
+        let (version_id, released, versioned) = repo
+            .complete_multipart_upload(MultipartCompletion {
+                bucket: "b".into(),
+                key: "k".into(),
+                upload_id: "u1".into(),
+                expected_content: upload_content,
+                data,
+                condition: PutCondition::None,
+                release_ids: vec!["dropped".into()],
+            })
+            .await
+            .expect("complete upload");
+        assert_eq!(version_id, "null", "{name}");
+        assert!(!versioned, "{name}");
+        assert_eq!(released, ["dropped", "old"], "{name}");
+        assert_eq!(repo.blob_ref_count("old").await.expect("refs"), 0, "{name}");
+        assert_eq!(
+            repo.blob_ref_count("dropped").await.expect("refs"),
+            0,
+            "{name}"
+        );
+        assert_eq!(
+            repo.blob_ref_count("part-1").await.expect("refs"),
+            1,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn multipart_complete_and_abort_match_across_backends() {
     for (name, repo) in backends().await {
         repo.create_bucket("b".into(), None)
@@ -650,7 +879,7 @@ async fn multipart_complete_and_abort_match_across_backends() {
             .expect("upload state");
         assert_eq!(state.content, upload_content, "{name}");
 
-        let (version_id, released) = repo
+        let (version_id, released, _) = repo
             .complete_multipart_upload(MultipartCompletion {
                 bucket: "b".into(),
                 key: "k".into(),
@@ -839,7 +1068,7 @@ async fn publish_intents_match_across_backends() {
         assert_eq!(pending[0].publish_id, "pid-1", "{name}");
         assert!(pending[0].resolved_at.is_none(), "{name}");
 
-        let published = repo
+        let (published, _, _) = repo
             .publish_object_with_new_blob(
                 "blob-1".into(),
                 Some("pid-1"),

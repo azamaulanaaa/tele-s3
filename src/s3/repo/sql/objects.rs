@@ -136,7 +136,7 @@ impl Repository {
         key: String,
         data: ObjectWrite,
         condition: PutCondition,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
@@ -146,9 +146,9 @@ impl Repository {
             .await;
 
         match result {
-            Ok(version_id) => {
+            Ok(output) => {
                 txn.commit().await.map_err(S3Error::internal_error)?;
-                Ok(version_id)
+                Ok(output)
             }
             Err(err) => {
                 txn.rollback().await.map_err(S3Error::internal_error)?;
@@ -169,7 +169,7 @@ impl Repository {
         key: String,
         data: ObjectWrite,
         condition: PutCondition,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
@@ -177,7 +177,7 @@ impl Repository {
 
         let result = async {
             Self::insert_blob(&txn, blob_id.clone(), blob_size).await?;
-            let version_id = self
+            let output = self
                 .cas_put_object_txn(&txn, bucket, key, data, condition)
                 .await?;
 
@@ -185,14 +185,14 @@ impl Repository {
                 Self::resolve_publish_intent_txn(&txn, publish_id, blob_id).await?;
             }
 
-            Ok(version_id)
+            Ok(output)
         }
         .await;
 
         match result {
-            Ok(version_id) => {
+            Ok(output) => {
                 txn.commit().await.map_err(S3Error::internal_error)?;
-                Ok(version_id)
+                Ok(output)
             }
             Err(err) => {
                 txn.rollback().await.map_err(S3Error::internal_error)?;
@@ -208,7 +208,7 @@ impl Repository {
         key: String,
         data: ObjectWrite,
         condition: PutCondition,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         // PostgreSQL does not make two readers wait. Take the per-key lock
         // before the condition read, so the read and the insert see one
         // writer at a time. This is a no-op on SQLite, which already holds a
@@ -287,6 +287,24 @@ impl Repository {
         Ok(m)
     }
 
+    async fn removed_null_blob_ids(
+        txn: &DatabaseTransaction,
+        bucket: &str,
+        key: &str,
+    ) -> S3Result<Vec<String>> {
+        let old = entity::object::Entity::find_by_id((
+            bucket.to_string(),
+            key.to_string(),
+            "null".to_string(),
+        ))
+        .one(txn)
+        .await
+        .map_err(S3Error::internal_error)?;
+        Ok(old
+            .map(|model| super::super::object_blob_ids_from_content(&model.content))
+            .unwrap_or_default())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn put_object_internal(
         &self,
@@ -296,8 +314,10 @@ impl Repository {
         data: ObjectWrite,
         versioning: Option<String>,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
+        let versioned = versioning.is_some();
         if versioning.is_none() {
+            let removed_ids = Self::removed_null_blob_ids(txn, &bucket, &key).await?;
             let version_id = "null".to_string();
             let active_model = entity::object::ActiveModel {
                 bucket_id: Set(bucket),
@@ -340,7 +360,7 @@ impl Repository {
                 .await
                 .map_err(S3Error::internal_error)?;
 
-            Ok(version_id)
+            Ok((version_id, removed_ids, versioned))
         } else if versioning.as_deref() == Some("Enabled") {
             let version_id = uuid::Uuid::new_v4().to_string();
 
@@ -374,8 +394,9 @@ impl Repository {
                 .await
                 .map_err(S3Error::internal_error)?;
 
-            Ok(version_id)
+            Ok((version_id, Vec::new(), versioned))
         } else {
+            let removed_ids = Self::removed_null_blob_ids(txn, &bucket, &key).await?;
             // Demote the old latest. The null version becomes latest again.
             entity::object::Entity::update_many()
                 .col_expr(entity::object::Column::IsLatest, Expr::value(false))
@@ -428,7 +449,7 @@ impl Repository {
                 .await
                 .map_err(S3Error::internal_error)?;
 
-            Ok(version_id)
+            Ok((version_id, removed_ids, versioned))
         }
     }
 
@@ -490,7 +511,7 @@ impl Repository {
         bucket: String,
         key: String,
         data: ObjectWrite,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, Vec<String>, bool)> {
         let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
@@ -507,9 +528,9 @@ impl Repository {
             .await;
 
         match result {
-            Ok(version_id) => {
+            Ok(output) => {
                 txn.commit().await.map_err(S3Error::internal_error)?;
-                Ok(version_id)
+                Ok(output)
             }
             Err(err) => {
                 txn.rollback().await.map_err(S3Error::internal_error)?;
