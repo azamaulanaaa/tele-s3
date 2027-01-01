@@ -888,6 +888,17 @@ fn resolve_key(key: &str) -> Result<i32, ReadOutcome> {
         .map_err(|_| KeyFault::Unaddressable.into())
 }
 
+/// Derive a 63-bit Telegram upload `file_id` from `uuid`.
+///
+/// The value is non-negative and non-zero. A zero result maps to 1.
+/// Pure. No clock or connection is involved.
+fn new_file_id(uuid: uuid::Uuid) -> i64 {
+    let masked = uuid.as_u128() & i64::MAX as u128;
+    let file_id = masked as i64;
+
+    if file_id == 0 { 1 } else { file_id }
+}
+
 /// The message id a `delete` should target.
 ///
 /// `None` when the key names nothing this backend wrote.
@@ -1567,13 +1578,7 @@ impl Backend for Grammers {
             });
         }
 
-        let file_id: i64 = {
-            let now = std::time::SystemTime::now();
-            let duration = now
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| BackendError::Other(e.into()))?;
-            duration.as_millis() as i64
-        };
+        let file_id = new_file_id(uuid::Uuid::new_v4());
 
         // The published file name is the caller's identifier verbatim. It is
         // deliberately opaque and carries no bucket or key. It becomes visible
@@ -1841,6 +1846,20 @@ impl Backend for Grammers {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, missing_docs)]
     use super::*;
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn file_ids_are_deterministic_non_negative_and_distinct() {
+        let first = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let second = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdf0);
+        let first_id = new_file_id(first);
+
+        assert_eq!(first_id, 0x0123_4567_89ab_cdef);
+        assert!(first_id > 0);
+        assert_ne!(first_id, new_file_id(second));
+        assert_eq!(new_file_id(uuid::Uuid::from_u128(0)), 1);
+        assert!(new_file_id(uuid::Uuid::from_u128(1u128 << 63)) > 0);
+    }
 
     #[test]
     #[allow(clippy::expect_used)]
