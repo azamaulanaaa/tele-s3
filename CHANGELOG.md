@@ -6,6 +6,70 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - - -
+## v0.10.1 - 2027-01-01
+#### Bug Fixes
+- (**backend**) remove published memory objects on reclaim - (da5fd64) - Aza Maulana
+- (**backend**) restore memory capacity on overwrite and cancel - (2ac4305) - Aza Maulana
+- (**backend**) retry history lookups after flood waits - (599af8f) - Aza Maulana
+- (**backend**) use portable bit predicate for self peer - (2315751) - Aza Maulana
+- (**backend**) never shorten or ignore extended flood waits - (968632b) - Aza Maulana
+- (**backend**) avoid file id collision on concurrent writes - (00088a0) - Aza Maulana
+- (**backend**) retry idempotent delete timeouts - (5355638) - Aza Maulana
+- (**config**) trim database url and open exact sqlite path - (b8cf267) - Aza Maulana
+- (**deps**) update vulnerable and yanked crates - (1511bb2) - Aza Maulana
+- (**s3**) report copy timestamp and source version - (0c297f0) - Aza Maulana
+- (**s3**) validate list and multipart query parameters - (33ca20d) - Aza Maulana
+- (**s3**) return correct ranged get and delete statuses - (7acdaac) - Aza Maulana
+- (**s3**) reclaim capped orphan candidates across passes - (ca91537) - Aza Maulana
+- (**s3**) reject oversized upload parts before writing - (6c31466) - Aza Maulana
+- (**s3**) report multipart upload initiated timestamp - (8fadffe) - Aza Maulana
+- (**s3**) validate tags and return tagged version id - (ec682e9) - Aza Maulana
+- (**s3**) reject delete markers for ACL and tagging - (2127fc3) - Aza Maulana
+- (**s3**) return no such bucket for missing bucket object actions - (41fa096) - Aza Maulana
+- (**s3**) validate copy object conditions and directives - (cacbc62) - Aza Maulana
+- (**s3**) report delete marker and idempotent version deletes - (36fd295) - Aza Maulana
+- (**s3**) rotate publish intent retries and keep uncertain intents - (80f27f6) - Aza Maulana
+- (**s3**) mark cleanup pending after reference release failures - (cc17490) - Aza Maulana
+- (**s3**) preserve upload part errors and cleanup intents - (1625913) - Aza Maulana
+- (**s3**) reject put object to missing bucket early - (1d65526) - Aza Maulana
+- (**s3**) validate upload part copy source conditions - (d890aff) - Aza Maulana
+- (**s3**) cap and default list parts max parts - (91cc388) - Aza Maulana
+- (**s3**) persist and validate multipart checksums - (09c5c7b) - Aza Maulana
+- (**s3**) validate multipart part numbers - (57e39ae) - Aza Maulana
+- (**s3**) report delete marker fields in bulk delete - (79bf8f7) - Aza Maulana
+- (**s3**) do not fail committed writes on cleanup errors - (857fed4) - Aza Maulana
+- (**s3**) make delete bucket atomic with emptiness check - (ee47def) - Aza Maulana
+- (**s3**) paginate version listing by logical entries - (7e0cd81) - Aza Maulana
+- (**s3**) return no entries for max-keys zero version listing - (e7db59e) - Aza Maulana
+- (**s3**) avoid repeated common prefixes on delimiter pages - (9f20ccb) - Aza Maulana
+- (**s3**) use strpos for PostgreSQL delimiter listing - (3788237) - Aza Maulana
+- (**s3**) reject listing a missing bucket - (a4a1d8d) - Aza Maulana
+- (**s3**) clean released multipart blobs without decrement - (eb2f3dd) - Aza Maulana
+- (**s3**) release overwritten blobs from publish transaction - (6098e9c) - Aza Maulana
+- (**s3**) claim orphan blobs before backend delete - (adac296) - Aza Maulana
+- (**s3**) reject acquire of missing blob rows - (b47bc18) - Aza Maulana
+- (**s3**) release blobs from bulk-deleted rows - (77c5677) - Aza Maulana
+- (**s3**) keep copy source refs after commit - (096a659) - Aza Maulana
+- (**s3**) reject put bucket versioning without status - (ea2dbc8) - Aza Maulana
+- (**s3**) validate multipart completion parts - (953e675) - Aza Maulana
+- (**s3**) fix chunker copy and overwrite paths - (8f79a85) - Aza Maulana
+- (**s3**) handle suspended versioning on delete - (deb1ccb) - Aza Maulana
+- (**s3**) fail delete when blob cleanup fails - (1c3f998) - Aza Maulana
+- (**s3**) reclaim backend bytes before deleting orphan rows - (e36074d) - Aza Maulana
+- (**server**) install metrics provider independently of traces - (3bafeaf) - Aza Maulana
+- (**server**) drain connections on SIGTERM and Ctrl-C - (17c09db) - Aza Maulana
+- (**storage**) use full precision version timestamps - (247aaac) - Aza Maulana
+- (**storage**) serialize SQL multipart mutations - (65e719a) - Aza Maulana
+#### Build system
+- (**mise**) add cakwe 0.3.0 - (9ffac16) - Aza Maulana
+#### Continuous Integration
+- (**hooks**) run checks and tests through cakwe - (b42b921) - Aza Maulana
+#### Miscellaneous Chores
+- (**ci**) remove smolvm and Makefile - (f181393) - Aza Maulana
+- load cakwe env in git hooks - (60c61c8) - Aza Maulana
+
+- - -
+
 ## v0.10.0 - 2026-11-29
 #### Features
 - (**config**) select the database backend - (59461a1) - Aza Maulana
