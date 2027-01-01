@@ -1,5 +1,5 @@
 # mise installs local development dependencies only.
-# Git hooks and make do not use mise.
+# Git hooks and scripts do not use mise directly. The cakwe jobs run mise install.
 
 [tools]
 cargo-deny = "0"
@@ -11,7 +11,6 @@ editorconfig-checker = "4"
 gitleaks = "8"
 hadolint = "2"
 jactionlint = "2"
-make = "4"
 # The npm tools need the Node.js runtime.
 node = "24"
 "npm:dclint" = "3"
