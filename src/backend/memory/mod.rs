@@ -140,6 +140,29 @@ impl<const N: usize, const M: usize> Memory<N, M> {
     }
 }
 
+/// Restore reserved slots when a write stops before the table commit.
+struct CapacityReservation<'a, const N: usize, const M: usize> {
+    memory: &'a Memory<N, M>,
+    slots: Vec<usize>,
+    chunks: Vec<[u8; M]>,
+}
+
+impl<const N: usize, const M: usize> Drop for CapacityReservation<'_, N, M> {
+    fn drop(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let slots = std::mem::take(&mut self.slots);
+        let chunks = std::mem::take(&mut self.chunks);
+        if self.memory.restore_capacity(slots, chunks).is_err() {
+            tracing::warn!(
+                error.type = "capacity_restore",
+                "memory backend could not restore reserved slots"
+            );
+        }
+    }
+}
+
 /// The reader carried bytes past the `size` the write declared.
 ///
 /// The declared length is authoritative. A body that runs past it cannot be
@@ -232,23 +255,25 @@ impl<const N: usize, const M: usize> Backend for Memory<N, M> {
             }
         }
 
-        let mut object = Object::<M> {
-            chunks: chunks_data,
+        // The guard restores the reserved slots on every early return and on
+        // cancellation at an await point below.
+        let mut reservation = CapacityReservation {
+            memory: self,
             slots: chunks_idx,
-            len: size as usize,
+            chunks: chunks_data,
         };
 
         {
-            let reminder_len = object.len % M;
-            let last_idx = object.chunks.len().saturating_sub(1);
+            let reminder_len = size as usize % M;
+            let last_idx = reservation.chunks.len().saturating_sub(1);
             let mut failure: Option<BackendError> = None;
-            for idx in 0..object.chunks.len() {
+            for idx in 0..reservation.chunks.len() {
                 let is_last = idx == last_idx;
 
                 let res = if is_last && reminder_len != 0 {
-                    reader.read_exact(&mut object.chunks[idx][..reminder_len])
+                    reader.read_exact(&mut reservation.chunks[idx][..reminder_len])
                 } else {
-                    reader.read_exact(&mut object.chunks[idx])
+                    reader.read_exact(&mut reservation.chunks[idx])
                 }
                 .await;
 
@@ -272,9 +297,6 @@ impl<const N: usize, const M: usize> Backend for Memory<N, M> {
             }
 
             if let Some(err) = failure {
-                let slots = std::mem::take(&mut object.slots);
-                let chunks = std::mem::take(&mut object.chunks);
-                self.restore_capacity(slots, chunks)?;
                 return Err(err);
             }
         }
@@ -289,8 +311,19 @@ impl<const N: usize, const M: usize> Backend for Memory<N, M> {
             let shard = Self::shard_for(&publish_id);
             let mut table = self.table[shard].write().await;
 
-            let object = Arc::new(object);
-            let _ = table.insert(publish_id.clone(), object);
+            let slots = std::mem::take(&mut reservation.slots);
+            let chunks = std::mem::take(&mut reservation.chunks);
+            let object = Arc::new(Object::<M> {
+                chunks,
+                slots,
+                len: size as usize,
+            });
+            let old = table.insert(publish_id.clone(), object);
+            drop(table);
+
+            if let Some(old) = old {
+                self.restore_capacity(old.slots.clone(), old.chunks.clone())?;
+            }
 
             publish_id
         };
@@ -686,6 +719,97 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(free_map.iter().all(|v| *v));
+        Ok(())
+    }
+
+    struct PendingReader;
+
+    impl AsyncRead for PendingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    struct ErrorReader;
+
+    impl AsyncRead for ErrorReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("injected read error")))
+        }
+    }
+
+    fn free_slot_count<const N: usize, const M: usize>(backend: &Memory<N, M>) -> usize {
+        backend.free_slots.lock().unwrap().len()
+    }
+
+    fn all_storage_slots_are_some<const N: usize, const M: usize>(backend: &Memory<N, M>) -> bool {
+        backend
+            .storage
+            .iter()
+            .all(|slot| slot.lock().unwrap().is_some())
+    }
+
+    async fn write_bytes<const N: usize, const M: usize>(
+        backend: &Memory<N, M>,
+        id: String,
+        bytes: Vec<u8>,
+    ) -> Result<String, BackendError> {
+        backend
+            .write(id, bytes.len() as u64, Box::pin(Cursor::new(bytes)))
+            .await
+    }
+
+    #[tokio::test]
+    async fn overwriting_a_key_frees_the_old_slots() -> anyhow::Result<()> {
+        let backend = Memory::<4, 2>::default();
+        let id = publish_id();
+        write_bytes(&backend, id.clone(), vec![1, 2, 3]).await?;
+        assert_eq!(free_slot_count(&backend), 2);
+
+        let key = write_bytes(&backend, id.clone(), vec![4, 5, 6]).await?;
+        assert_eq!(key, id);
+        assert_eq!(
+            free_slot_count(&backend),
+            2,
+            "the old object's slots must return to the free list"
+        );
+        let mut reader = present(backend.read(key.clone(), 0, None).await?)?;
+        let mut out = Vec::new();
+        let _ = reader.read_to_end(&mut out).await?;
+        assert_eq!(out, vec![4, 5, 6]);
+
+        backend.delete(key).await?;
+        assert_eq!(free_slot_count(&backend), 4);
+        assert!(all_storage_slots_are_some(&backend));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_failed_writes_restore_reserved_slots() -> anyhow::Result<()> {
+        let backend = Memory::<2, 2>::default();
+        let cancelled = backend.write(publish_id(), 4, Box::pin(PendingReader));
+        assert!(futures::FutureExt::now_or_never(cancelled).is_none());
+        assert_eq!(free_slot_count(&backend), 2);
+        assert!(all_storage_slots_are_some(&backend));
+
+        let failed = backend.write(publish_id(), 4, Box::pin(ErrorReader)).await;
+        assert!(failed.is_err());
+        assert_eq!(free_slot_count(&backend), 2);
+        assert!(all_storage_slots_are_some(&backend));
+
+        let key = write_bytes(&backend, publish_id(), vec![1, 2, 3, 4]).await?;
+        let mut reader = present(backend.read(key, 0, None).await?)?;
+        let mut out = Vec::new();
+        let _ = reader.read_to_end(&mut out).await?;
+        assert_eq!(out, vec![1, 2, 3, 4]);
         Ok(())
     }
 
