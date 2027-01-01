@@ -365,6 +365,7 @@ impl Repository {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        self.inject(Fault::BlobCleanup)?;
 
         let mut distinct = ids.to_vec();
         distinct.sort_unstable();

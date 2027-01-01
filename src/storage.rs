@@ -322,6 +322,8 @@ pub(crate) enum Fault {
     ObjectRead,
     /// Fail a blob reference release.
     BlobRelease,
+    /// Fail a blob cleanup claim after the reference release.
+    BlobCleanup,
     /// Fail a multipart state delete.
     StateDelete,
     /// Fail a publish intent update.
@@ -331,7 +333,7 @@ pub(crate) enum Fault {
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct Faults {
-    flags: [AtomicBool; 5],
+    flags: [AtomicBool; 6],
     fail_blob_insert: std::sync::Mutex<Option<String>>,
 }
 

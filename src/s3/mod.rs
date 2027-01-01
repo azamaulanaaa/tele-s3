@@ -152,14 +152,26 @@ impl<B: Backend> TeleS3<B> {
             .filter(|id| !candidate_set.contains(*id))
             .cloned()
             .collect();
-        let counts = self.repo.blob_ref_counts(&to_check).await?;
+        let counts = match self.repo.blob_ref_counts(&to_check).await {
+            Ok(counts) => counts,
+            Err(err) => {
+                self.mark_blob_cleanup_pending();
+                return Err(err);
+            }
+        };
         for id in &to_check {
             if counts.get(id).copied().unwrap_or(0) <= 0 {
                 candidates.push(id.clone());
             }
         }
 
-        self.cleanup_claimed_blob_rows(candidates).await
+        match self.cleanup_claimed_blob_rows(candidates).await {
+            Ok(failed) => Ok(failed),
+            Err(err) => {
+                self.mark_blob_cleanup_pending();
+                Err(err)
+            }
+        }
     }
 
     /// Release and clean up blobs for a committed mutation.
@@ -208,15 +220,25 @@ impl<B: Backend> TeleS3<B> {
         if ids.is_empty() {
             return Ok(());
         }
-        let counts = self.repo.blob_ref_counts(&ids).await?;
+        let counts = match self.repo.blob_ref_counts(&ids).await {
+            Ok(counts) => counts,
+            Err(err) => {
+                self.mark_blob_cleanup_pending();
+                return Err(err);
+            }
+        };
         let candidates: Vec<String> = ids
             .into_iter()
             .filter(|id| counts.get(id).copied().unwrap_or(0) <= 0)
             .collect();
 
-        let _failed = self.cleanup_claimed_blob_rows(candidates).await?;
-
-        Ok(())
+        match self.cleanup_claimed_blob_rows(candidates).await {
+            Ok(_failed) => Ok(()),
+            Err(err) => {
+                self.mark_blob_cleanup_pending();
+                Err(err)
+            }
+        }
     }
 
     /// Claim and delete rows whose reference count is zero.
@@ -1414,6 +1436,43 @@ mod tests {
             blob_rows(&svc).await.is_empty(),
             "a confirmed delete must drop the row"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn post_release_cleanup_failure_marks_pending_and_retries() {
+        let svc = service(false).await;
+        svc.repo
+            .register_new_blob("b0".into(), 1)
+            .await
+            .expect("register");
+        svc.release_blobs_reporting(vec!["b0".to_string()])
+            .await
+            .expect("release succeeds");
+        assert!(!svc.has_pending_blob_cleanup());
+        assert!(blob_rows(&svc).await.is_empty());
+
+        svc.repo
+            .register_new_blob("b1".into(), 1)
+            .await
+            .expect("register");
+        svc.repo
+            .redb_store()
+            .set_fault(crate::storage::Fault::BlobCleanup, true);
+        let err = svc
+            .release_blobs_reporting(vec!["b1".to_string()])
+            .await
+            .expect_err("cleanup claim failure must propagate");
+        assert_eq!(*err.code(), s3s::S3ErrorCode::InternalError);
+        assert!(svc.has_pending_blob_cleanup());
+        assert_eq!(blob_rows(&svc).await, [0]);
+
+        svc.repo
+            .redb_store()
+            .set_fault(crate::storage::Fault::BlobCleanup, false);
+        assert_eq!(svc.reconcile_orphan_blobs().await.expect("reconcile"), 1);
+        assert!(blob_rows(&svc).await.is_empty());
+        assert!(!svc.has_pending_blob_cleanup());
     }
 
     #[tokio::test]
