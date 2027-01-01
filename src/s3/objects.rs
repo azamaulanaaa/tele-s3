@@ -1025,6 +1025,7 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<ListObjectsInput>,
     ) -> S3Result<S3Response<ListObjectsOutput>> {
+        self.repo.get_bucket(&req.input.bucket).await?;
         let max_keys = checked_max_keys(req.input.max_keys)?;
         let limit =
             u64::try_from(max_keys).map_err(|_| S3Error::new(S3ErrorCode::InvalidArgument))?;
@@ -1078,6 +1079,7 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<ListObjectsV2Input>,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
+        self.repo.get_bucket(&req.input.bucket).await?;
         let max_keys = checked_max_keys(req.input.max_keys)?;
         let limit =
             u64::try_from(max_keys).map_err(|_| S3Error::new(S3ErrorCode::InvalidArgument))?;
@@ -2879,6 +2881,39 @@ mod tests {
             .await
             .expect("oversized max-keys must be clamped, not rejected");
         assert_eq!(res.output.max_keys, Some(1000));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn listing_a_missing_bucket_returns_no_such_bucket() {
+        let svc = test_service().await;
+
+        let err = svc
+            .list_objects_inner(list_req("missing", None))
+            .await
+            .expect_err("a missing bucket must fail ListObjects");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+
+        let err = svc
+            .list_objects_v2_inner(list_v2_req("missing", None))
+            .await
+            .expect_err("a missing bucket must fail ListObjectsV2");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        let res = svc
+            .list_objects_inner(list_req("b", None))
+            .await
+            .expect("an existing bucket must list");
+        assert_eq!(res.output.contents.unwrap_or_default().len(), 0);
+        let res = svc
+            .list_objects_v2_inner(list_v2_req("b", None))
+            .await
+            .expect("an existing bucket must list");
+        assert_eq!(res.output.contents.unwrap_or_default().len(), 0);
     }
 
     #[tokio::test]
