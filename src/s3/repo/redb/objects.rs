@@ -352,7 +352,7 @@ impl Repository {
         key: &str,
         version_id: Option<&str>,
         tags: serde_json::Value,
-    ) -> S3Result<()> {
+    ) -> S3Result<Option<String>> {
         let bucket = bucket.to_owned();
         let key = key.to_owned();
         let version_id = version_id.map(str::to_owned);
@@ -360,7 +360,16 @@ impl Repository {
         self.store
             .run(move |db| {
                 let txn = db.begin_write().store()?;
+                let response_version_id;
                 {
+                    let versioned = {
+                        let buckets = txn.open_table(BUCKETS).store()?;
+                        bucket_row(&buckets, &bucket)
+                            .store()?
+                            .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchBucket))?
+                            .versioning_status
+                            .is_some()
+                    };
                     let mut objects = txn.open_table(OBJECTS).store()?;
                     let target = if let Some(version_id) = &version_id {
                         object_row(&objects, &bucket, &key, version_id).store()?
@@ -370,6 +379,11 @@ impl Repository {
                     };
                     let Some(mut row) = target else {
                         return Err(S3Error::new(S3ErrorCode::NoSuchKey));
+                    };
+                    response_version_id = if version_id.is_some() || versioned {
+                        Some(row.version_id.clone())
+                    } else {
+                        None
                     };
                     row.tags = tags;
                     let bytes = encode(&row).store()?;
@@ -386,12 +400,13 @@ impl Repository {
                 }
                 txn.commit().store()?;
 
-                Ok(())
+                Ok(response_version_id)
             })
             .await
     }
 
     /// Version id of the current latest entry for a key, if any.
+    #[cfg(test)]
     pub(crate) async fn latest_version_id(
         &self,
         bucket: &str,

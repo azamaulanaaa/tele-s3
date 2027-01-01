@@ -8,6 +8,8 @@
 
 use s3s::{S3Error, S3ErrorCode, S3Result};
 
+use super::tags::validate_tags;
+
 /// Percent-decode a `x-amz-tagging` query-param string (`Key1=Value1&...`).
 ///
 /// Decoding works on bytes from start to finish. The code appends escaped
@@ -53,7 +55,7 @@ pub(crate) fn tagging_header_to_json(tagging: Option<&str>) -> S3Result<serde_js
         return Ok(serde_json::json!([]));
     }
 
-    let mut list = Vec::new();
+    let mut pairs = Vec::new();
     for pair in header.split('&') {
         if pair.is_empty() {
             continue;
@@ -61,17 +63,14 @@ pub(crate) fn tagging_header_to_json(tagging: Option<&str>) -> S3Result<serde_js
         let (k, v) = pair
             .split_once('=')
             .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument))?;
-        let key = percent_decode(k.trim())?;
-        let value = percent_decode(v.trim())?;
-        if key.is_empty() || key.len() > 128 || value.len() > 256 {
-            return Err(S3Error::new(S3ErrorCode::InvalidArgument));
-        }
-        list.push(serde_json::json!({"key": key, "value": value}));
+        pairs.push((percent_decode(k.trim())?, percent_decode(v.trim())?));
     }
+    validate_tags(&pairs)?;
 
-    if list.len() > 10 {
-        return Err(S3Error::new(S3ErrorCode::InvalidArgument));
-    }
+    let list = pairs
+        .into_iter()
+        .map(|(key, value)| serde_json::json!({"key": key, "value": value}))
+        .collect();
 
     Ok(serde_json::Value::Array(list))
 }
@@ -141,6 +140,28 @@ mod tests {
         ] {
             assert_eq!(percent_decode(input).unwrap(), expected, "input {input:?}");
         }
+    }
+
+    #[test]
+    fn tagging_header_rejects_duplicate_and_invalid_tags() {
+        let err = tagging_header_to_json(Some("k=v&k=other")).expect_err("duplicate key");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidTag);
+        let eleven = (0..11)
+            .map(|i| format!("k{i}=v"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let err = tagging_header_to_json(Some(&eleven)).expect_err("11 tags");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidTag);
+        let err = tagging_header_to_json(Some("=v")).expect_err("empty key");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidTag);
+        let long_key = format!("{}=v", "k".repeat(129));
+        let err = tagging_header_to_json(Some(&long_key)).expect_err("long key");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidTag);
+        let long_value = format!("k={}", "v".repeat(257));
+        let err = tagging_header_to_json(Some(&long_value)).expect_err("long value");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidTag);
+        let boundary = format!("{}={}", "k".repeat(128), "v".repeat(256));
+        tagging_header_to_json(Some(&boundary)).expect("boundary tags pass");
     }
 
     #[test]

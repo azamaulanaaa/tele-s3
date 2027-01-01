@@ -296,7 +296,7 @@ impl Repository {
         key: &str,
         version_id: Option<&str>,
         tags: serde_json::Value,
-    ) -> S3Result<()> {
+    ) -> S3Result<Option<String>> {
         match self {
             Self::Redb(repo) => {
                 repo.set_object_tags_versioned(bucket, key, version_id, tags)
@@ -310,6 +310,7 @@ impl Repository {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn latest_version_id(
         &self,
         bucket: &str,

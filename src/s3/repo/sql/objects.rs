@@ -498,28 +498,64 @@ impl Repository {
         key: &str,
         version_id: Option<&str>,
         tags: serde_json::Value,
-    ) -> S3Result<()> {
-        let mut query = entity::object::Entity::update_many()
-            .col_expr(entity::object::Column::Tags, Expr::value(tags))
-            .filter(entity::object::Column::BucketId.eq(bucket))
-            .filter(entity::object::Column::Id.eq(key));
-        if let Some(vid) = version_id {
-            query = query.filter(entity::object::Column::VersionId.eq(vid));
-        } else {
-            query = query.filter(entity::object::Column::IsLatest.eq(true));
-        }
-        let result = query
-            .exec(&self.db)
+    ) -> S3Result<Option<String>> {
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
-        if result.rows_affected == 0 {
-            return Err(S3Error::new(S3ErrorCode::NoSuchKey));
-        }
+        crate::storage::lock_bucket(&txn, bucket)
+            .await
+            .map_err(S3Error::internal_error)?;
+        crate::storage::lock_object_key(&txn, bucket, key)
+            .await
+            .map_err(S3Error::internal_error)?;
 
-        Ok(())
+        let result: S3Result<Option<String>> = async {
+            let bucket_model = Self::get_bucket_txn(&txn, bucket).await?;
+            let versioned = bucket_model.versioning_status.is_some();
+            let mut target_query = entity::object::Entity::find()
+                .filter(entity::object::Column::BucketId.eq(bucket))
+                .filter(entity::object::Column::Id.eq(key));
+            if let Some(vid) = version_id {
+                target_query = target_query.filter(entity::object::Column::VersionId.eq(vid));
+            } else {
+                target_query = target_query.filter(entity::object::Column::IsLatest.eq(true));
+            }
+            let model = target_query
+                .one(&txn)
+                .await
+                .map_err(S3Error::internal_error)?
+                .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey))?;
+            let response_version_id = if version_id.is_some() || versioned {
+                Some(model.version_id.clone())
+            } else {
+                None
+            };
+            entity::object::Entity::update_many()
+                .col_expr(entity::object::Column::Tags, Expr::value(tags))
+                .filter(entity::object::Column::BucketId.eq(bucket))
+                .filter(entity::object::Column::Id.eq(key))
+                .filter(entity::object::Column::VersionId.eq(model.version_id))
+                .exec(&txn)
+                .await
+                .map_err(S3Error::internal_error)?;
+            Ok(response_version_id)
+        }
+        .await;
+
+        match result {
+            Ok(response_version_id) => {
+                txn.commit().await.map_err(S3Error::internal_error)?;
+                Ok(response_version_id)
+            }
+            Err(err) => {
+                let _ = txn.rollback().await;
+                Err(err)
+            }
+        }
     }
 
     /// Version id of the current latest entry for a key, if any.
+    #[cfg(test)]
     pub(crate) async fn latest_version_id(
         &self,
         bucket: &str,

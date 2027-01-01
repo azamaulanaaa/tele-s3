@@ -1393,28 +1393,6 @@ impl<B: Backend> TeleS3<B> {
         Ok(())
     }
 
-    /// The version a tagging write reports back.
-    ///
-    /// Without an explicit `versionId`, the write applies to the latest version. That version is only reported on a versioned bucket.
-    async fn tagging_write_version_id(
-        &self,
-        bucket: &str,
-        key: &str,
-        version_id: Option<&str>,
-    ) -> S3Result<Option<String>> {
-        if let Some(vid) = version_id {
-            return Ok(Some(vid.to_owned()));
-        }
-
-        let versioned = self.repo.get_bucket_versioning(bucket).await?.is_some();
-
-        if versioned {
-            self.repo.latest_version_id(bucket, key).await
-        } else {
-            Ok(None)
-        }
-    }
-
     #[instrument(skip(self), err)]
     pub(crate) async fn get_object_acl_inner(
         &self,
@@ -1481,16 +1459,10 @@ impl<B: Backend> TeleS3<B> {
         let vid = req.input.version_id.clone();
         self.resolve_read_object(&req.input.bucket, &req.input.key, vid.as_deref())
             .await?;
-        self.repo
-            .set_object_tags_versioned(
-                &req.input.bucket,
-                &req.input.key,
-                vid.as_deref(),
-                tags_to_json(req.input.tagging),
-            )
-            .await?;
+        let tags = tags_to_json(req.input.tagging)?;
         let version_id = self
-            .tagging_write_version_id(&req.input.bucket, &req.input.key, vid.as_deref())
+            .repo
+            .set_object_tags_versioned(&req.input.bucket, &req.input.key, vid.as_deref(), tags)
             .await?;
         Ok(S3Response::new(PutObjectTaggingOutput { version_id }))
     }
@@ -1503,16 +1475,14 @@ impl<B: Backend> TeleS3<B> {
         let vid = req.input.version_id.clone();
         self.resolve_read_object(&req.input.bucket, &req.input.key, vid.as_deref())
             .await?;
-        self.repo
+        let version_id = self
+            .repo
             .set_object_tags_versioned(
                 &req.input.bucket,
                 &req.input.key,
                 vid.as_deref(),
                 serde_json::json!([]),
             )
-            .await?;
-        let version_id = self
-            .tagging_write_version_id(&req.input.bucket, &req.input.key, vid.as_deref())
             .await?;
         Ok(S3Response::new(DeleteObjectTaggingOutput { version_id }))
     }
@@ -2513,6 +2483,95 @@ mod tests {
             .await
             .expect("unversioned head must succeed");
         assert_eq!(res.output.version_id, None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn tagging_reports_the_affected_version_and_rejects_invalid_tags() {
+        let svc = spacious_service().await;
+        svc.repo
+            .create_bucket("plain".into(), None)
+            .await
+            .expect("create unversioned bucket");
+        svc.put_object_inner(put_body_req("plain", "k", Some(1), b"a".to_vec()))
+            .await
+            .expect("put unversioned");
+        let res = svc
+            .put_object_tagging_inner(put_tagging_req("plain", "k", None))
+            .await
+            .expect("put unversioned tags");
+        assert_eq!(res.output.version_id, None);
+        let res = svc
+            .delete_object_tagging_inner(delete_tagging_req("plain", "k", None))
+            .await
+            .expect("delete unversioned tags");
+        assert_eq!(res.output.version_id, None);
+
+        let mut invalid = put_tagging_req("plain", "k", None);
+        invalid.input.tagging.tag_set = (0..11)
+            .map(|i| s3s::dto::Tag {
+                key: Some(format!("k{i}")),
+                value: Some("v".into()),
+            })
+            .collect();
+        let err = svc
+            .put_object_tagging_inner(invalid)
+            .await
+            .expect_err("11 request tags must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidTag);
+        let mut invalid_header = put_body_req("plain", "header", Some(1), b"a".to_vec());
+        invalid_header.input.tagging = Some("k=v&k=other".into());
+        let err = svc
+            .put_object_inner(invalid_header)
+            .await
+            .expect_err("duplicate header tags must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidTag);
+
+        svc.repo
+            .create_bucket("vers".into(), None)
+            .await
+            .expect("create versioned bucket");
+        svc.repo
+            .put_bucket_versioning("vers", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        svc.put_object_inner(put_body_req("vers", "k", Some(1), b"a".to_vec()))
+            .await
+            .expect("put numbered");
+        let numbered = svc
+            .repo
+            .latest_version_id("vers", "k")
+            .await
+            .expect("lookup version")
+            .expect("numbered version");
+        let res = svc
+            .put_object_tagging_inner(put_tagging_req("vers", "k", None))
+            .await
+            .expect("put latest tags");
+        assert_eq!(res.output.version_id.as_deref(), Some(numbered.as_str()));
+        let res = svc
+            .put_object_tagging_inner(put_tagging_req("vers", "k", Some(numbered.clone())))
+            .await
+            .expect("put explicit tags");
+        assert_eq!(res.output.version_id.as_deref(), Some(numbered.as_str()));
+
+        svc.repo
+            .put_bucket_versioning("vers", Some("Suspended".into()))
+            .await
+            .expect("suspend versioning");
+        svc.put_object_inner(put_body_req("vers", "k", Some(1), b"b".to_vec()))
+            .await
+            .expect("put null version");
+        let res = svc
+            .put_object_tagging_inner(put_tagging_req("vers", "k", None))
+            .await
+            .expect("put null tags");
+        assert_eq!(res.output.version_id.as_deref(), Some("null"));
+        let res = svc
+            .delete_object_tagging_inner(delete_tagging_req("vers", "k", Some(numbered.clone())))
+            .await
+            .expect("delete explicit tags");
+        assert_eq!(res.output.version_id.as_deref(), Some(numbered.as_str()));
     }
 
     #[tokio::test]
