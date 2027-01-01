@@ -542,8 +542,10 @@ impl<B: Backend> TeleS3<B> {
         self.repo.acquire_blob_refs(&acquire_items).await?;
 
         // The destination now owns references on the source blobs. If a later
-        // step fails, release those references before the error returns. The
-        // acquire runs before any release, so a self-copy keeps its references.
+        // step fails before the destination commit, release those references
+        // before the error returns. The acquire runs before any release, so a
+        // self-copy keeps its references.
+        let mut destination_committed = false;
         let result: S3Result<S3Response<CopyObjectOutput>> = async {
             let content_json = serde_json::to_value(&metadata).map_err(S3Error::internal_error)?;
 
@@ -625,6 +627,7 @@ impl<B: Backend> TeleS3<B> {
                 .repo
                 .upsert_object(req.input.bucket.clone(), req.input.key.clone(), data)
                 .await?;
+            destination_committed = true;
             let destination_last_modified = chrono::Local::now().to_utc();
 
             if let Some(delete_old_future) = delete_old_future {
@@ -650,20 +653,22 @@ impl<B: Backend> TeleS3<B> {
         match result {
             Ok(res) => Ok(res),
             Err(mut err) => {
-                let ids: Vec<String> = acquire_items.iter().map(|(id, _)| id.clone()).collect();
-                if let Err(cleanup_err) = self.release_blobs(ids).await {
-                    // The first error stays the returned error. The cleanup
-                    // error is context. A failed cleanup must not hide the
-                    // error that caused the compensation.
-                    tracing::warn!(
-                        error.message = %cleanup_err,
-                        "The copy cleanup could not release the acquired blob references"
-                    );
-                    let cause = err.source().map(ToString::to_string);
-                    err.set_source(Box::new(CopyCleanupFailure {
-                        cleanup: cleanup_err,
-                        cause,
-                    }));
+                if !destination_committed {
+                    let ids: Vec<String> = acquire_items.iter().map(|(id, _)| id.clone()).collect();
+                    if let Err(cleanup_err) = self.release_blobs(ids).await {
+                        // The first error stays the returned error. The
+                        // cleanup error is context. A failed cleanup must not
+                        // hide the error that caused the compensation.
+                        tracing::warn!(
+                            error.message = %cleanup_err,
+                            "The copy cleanup could not release the acquired blob references"
+                        );
+                        let cause = err.source().map(ToString::to_string);
+                        err.set_source(Box::new(CopyCleanupFailure {
+                            cleanup: cleanup_err,
+                            cause,
+                        }));
+                    }
                 }
                 Err(err)
             }
@@ -3275,6 +3280,91 @@ mod tests {
             context.to_string().contains("injected storage failure"),
             "the cleanup error must stay in the source chain: {context}"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn a_committed_copy_keeps_source_refs_when_old_cleanup_fails() {
+        let svc = spacious_service().await;
+        let source_blob = "copy-source-blob".to_string();
+        let old_blob = "copy-old-dest-blob".to_string();
+        svc.repo
+            .create_bucket("b".to_string(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .acquire_blob_refs(&[(source_blob.clone(), 1), (old_blob.clone(), 1)])
+            .await
+            .expect("acquire source and old destination blobs");
+        svc.repo
+            .cas_put_object(
+                "b".to_string(),
+                "src".to_string(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("src-etag".into()),
+                    content: serde_json::json!({
+                        "item": [{"id": source_blob.clone(), "offset": 0, "size": 1}]
+                    }),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::super::repo::PutCondition::None,
+            )
+            .await
+            .expect("seed the source object");
+        svc.repo
+            .cas_put_object(
+                "b".to_string(),
+                "dst".to_string(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("old-etag".into()),
+                    content: serde_json::json!({
+                        "item": [{"id": old_blob.clone(), "offset": 0, "size": 1}]
+                    }),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::super::repo::PutCondition::None,
+            )
+            .await
+            .expect("seed the old destination object");
+
+        svc.repo.redb_store().set_fault(Fault::BlobRelease, true);
+        let err = svc
+            .copy_object_inner(copy_req("b", "dst", "src"))
+            .await
+            .expect_err("failed old-destination cleanup must fail the copy");
+        let source = err.source().expect("cleanup failure source");
+        assert!(
+            !source.to_string().contains(" after "),
+            "committed copy must not run compensation cleanup: {source}"
+        );
+        assert_eq!(
+            svc.repo
+                .blob_ref_count(&source_blob)
+                .await
+                .expect("source refs"),
+            2,
+            "source and destination must keep their source references"
+        );
+        assert_eq!(
+            svc.repo
+                .blob_ref_count(&old_blob)
+                .await
+                .expect("old destination refs"),
+            1,
+            "failed old-destination cleanup must keep its reference"
+        );
+        let destination = svc.repo.get_object("b", "dst").await.expect("destination");
+        let metadata: Metadata =
+            serde_json::from_value(destination.content).expect("destination metadata");
+        assert_eq!(metadata.item[0].id, source_blob);
     }
 
     #[tokio::test]
