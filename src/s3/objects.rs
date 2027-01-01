@@ -194,6 +194,8 @@ impl<B: Backend> TeleS3<B> {
             req.input.if_none_match.as_ref(),
         )?;
 
+        self.repo.get_bucket(&req.input.bucket).await?;
+
         // Fast-fail doomed conditional writes before streaming into the
         // backend; the atomic re-check still happens at publish commit time.
         self.precondition_gate(&req.input.bucket, &req.input.key, &condition)
@@ -3026,6 +3028,32 @@ mod tests {
             intents(&svc).await.is_empty(),
             "an empty body never calls the backend, so it has no publish to record"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn put_object_missing_bucket_fails_before_backend_write() {
+        let svc = flaky_write_service().await;
+        svc.backend.fail_writes(true);
+
+        let err = svc
+            .put_object_inner(put_body_req("missing", "k", Some(3), b"abc".to_vec()))
+            .await
+            .expect_err("missing bucket must fail");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+        assert!(
+            intents(&svc).await.is_empty(),
+            "a missing bucket must not record a publish intent"
+        );
+
+        svc.backend.fail_writes(false);
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.put_object_inner(put_body_req("b", "k", Some(3), b"abc".to_vec()))
+            .await
+            .expect("existing bucket write succeeds");
     }
 
     #[tokio::test]
