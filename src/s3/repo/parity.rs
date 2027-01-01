@@ -95,8 +95,82 @@ async fn buckets_match_across_backends() {
             "{name}"
         );
 
+        assert_code(
+            repo.delete_bucket("b").await,
+            S3ErrorCode::BucketNotEmpty,
+            name,
+        );
+        assert!(repo.bucket_exists("b").await.expect("still exists"));
+
+        let version_id = repo
+            .get_object("b", "k")
+            .await
+            .expect("read object")
+            .version_id;
+        repo.delete_object_versioned("b", "k", Some(&version_id))
+            .await
+            .expect("delete object");
         repo.delete_bucket("b").await.expect("delete bucket");
         assert!(!repo.bucket_exists("b").await.expect("deleted"));
+    }
+}
+
+#[tokio::test]
+async fn delete_bucket_is_atomic_and_reports_missing_or_nonempty() {
+    for (name, repo) in backends().await {
+        assert_code(
+            repo.delete_bucket("missing").await,
+            S3ErrorCode::NoSuchBucket,
+            name,
+        );
+
+        repo.create_bucket("objs".into(), None)
+            .await
+            .expect("create bucket");
+        repo.cas_put_object("objs".into(), "k".into(), write("e1"), PutCondition::None)
+            .await
+            .expect("put object");
+        assert_code(
+            repo.delete_bucket("objs").await,
+            S3ErrorCode::BucketNotEmpty,
+            name,
+        );
+        assert!(repo.bucket_exists("objs").await.expect("object bucket"));
+        repo.delete_object_versioned("objs", "k", None)
+            .await
+            .expect("delete object");
+        repo.delete_bucket("objs")
+            .await
+            .expect("empty bucket delete");
+        assert!(!repo.bucket_exists("objs").await.expect("deleted bucket"));
+
+        repo.create_bucket("uploads".into(), None)
+            .await
+            .expect("create bucket");
+        repo.upsert_multipart_upload_state(MultipartUploadStateUpdate {
+            bucket: "uploads".into(),
+            key: "k".into(),
+            upload_id: "u".into(),
+            content_type: None,
+            user_metadata: serde_json::json!({}),
+            tags: serde_json::json!([]),
+            content: serde_json::json!({}),
+        })
+        .await
+        .expect("create upload");
+        assert_code(
+            repo.delete_bucket("uploads").await,
+            S3ErrorCode::BucketNotEmpty,
+            name,
+        );
+        assert!(repo.bucket_exists("uploads").await.expect("upload bucket"));
+        repo.delete_multipart_upload_state("uploads", "k", "u")
+            .await
+            .expect("delete upload");
+        repo.delete_bucket("uploads")
+            .await
+            .expect("empty bucket delete");
+        assert!(!repo.bucket_exists("uploads").await.expect("deleted bucket"));
     }
 }
 

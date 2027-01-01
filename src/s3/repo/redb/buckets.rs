@@ -3,7 +3,7 @@ use s3s::{S3Error, S3ErrorCode, S3Result};
 use tracing::instrument;
 
 use super::{Repository, StoreResultExt};
-use crate::storage::{BUCKETS, BucketRow, OBJECTS, decode, encode};
+use crate::storage::{BUCKETS, BucketRow, MULTIPART, OBJECTS, decode, encode};
 
 impl Repository {
     pub(crate) async fn get_bucket_versioning(&self, bucket: &str) -> S3Result<Option<String>> {
@@ -97,6 +97,31 @@ impl Repository {
         self.store
             .run(move |db| {
                 let txn = db.begin_write().store()?;
+                let exists = {
+                    let table = txn.open_table(BUCKETS).store()?;
+                    table.get(name.as_str()).store()?.is_some()
+                };
+                if !exists {
+                    return Err(S3Error::new(S3ErrorCode::NoSuchBucket));
+                }
+                {
+                    let table = txn.open_table(OBJECTS).store()?;
+                    if let Some(entry) = table.range((name.as_str(), "", "")..).store()?.next() {
+                        let (key, _) = entry.store()?;
+                        if key.value().0 == name {
+                            return Err(S3Error::new(S3ErrorCode::BucketNotEmpty));
+                        }
+                    }
+                }
+                {
+                    let table = txn.open_table(MULTIPART).store()?;
+                    if let Some(entry) = table.range((name.as_str(), "", "")..).store()?.next() {
+                        let (key, _) = entry.store()?;
+                        if key.value().0 == name {
+                            return Err(S3Error::new(S3ErrorCode::BucketNotEmpty));
+                        }
+                    }
+                }
                 {
                     let mut table = txn.open_table(BUCKETS).store()?;
                     table.remove(name.as_str()).store()?;
@@ -109,6 +134,7 @@ impl Repository {
     }
 
     #[instrument(skip(self), level = "debug", err)]
+    #[cfg(test)]
     pub(crate) async fn get_bucket_object_count(&self, name: &str) -> S3Result<u64> {
         let name = name.to_owned();
 
@@ -132,6 +158,7 @@ impl Repository {
     }
 
     #[instrument(skip(self), level = "debug", err)]
+    #[cfg(test)]
     pub(crate) async fn bucket_exists(&self, name: &str) -> S3Result<bool> {
         let name = name.to_owned();
 

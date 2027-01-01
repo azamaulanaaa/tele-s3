@@ -88,22 +88,6 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<DeleteBucketInput>,
     ) -> S3Result<S3Response<DeleteBucketOutput>> {
-        let is_exists = self.repo.bucket_exists(&req.input.bucket).await?;
-        if !is_exists {
-            return Err(S3Error::new(S3ErrorCode::NoSuchBucket));
-        }
-
-        let object_count = self.repo.get_bucket_object_count(&req.input.bucket).await?;
-        if object_count > 0 {
-            return Err(S3Error::new(S3ErrorCode::BucketNotEmpty));
-        }
-
-        // In-flight multipart uploads also block deletion, like S3.
-        let upload_count = self.repo.get_bucket_upload_count(&req.input.bucket).await?;
-        if upload_count > 0 {
-            return Err(S3Error::new(S3ErrorCode::BucketNotEmpty));
-        }
-
         self.repo.delete_bucket(&req.input.bucket).await?;
 
         let res = S3Response::new(DeleteBucketOutput::default());
@@ -367,6 +351,30 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn delete_missing_bucket_returns_no_such_bucket() {
+        let svc = test_service().await;
+        let err = svc
+            .delete_bucket_inner(S3Request {
+                input: DeleteBucketInput {
+                    bucket: "missing".to_string(),
+                    ..Default::default()
+                },
+                method: http::Method::DELETE,
+                uri: "/missing".parse().expect("uri"),
+                headers: http::HeaderMap::new(),
+                extensions: http::Extensions::default(),
+                credentials: None,
+                region: None,
+                service: None,
+                trailing_headers: None,
+            })
+            .await
+            .expect_err("missing bucket must fail");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
     }
 
     #[tokio::test]

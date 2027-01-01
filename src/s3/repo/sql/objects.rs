@@ -244,10 +244,12 @@ impl Repository {
         data: ObjectWrite,
         condition: PutCondition,
     ) -> S3Result<(String, Vec<String>, bool)> {
-        // PostgreSQL does not make two readers wait. Take the per-key lock
-        // before the condition read, so the read and the insert see one
-        // writer at a time. This is a no-op on SQLite, which already holds a
-        // database-wide write lock.
+        // PostgreSQL does not make two readers wait. Lock the bucket first,
+        // then take the per-key lock before the condition read, so the read
+        // and insert see one writer at a time. This is a no-op on SQLite.
+        crate::storage::lock_bucket(txn, &bucket)
+            .await
+            .map_err(S3Error::internal_error)?;
         crate::storage::lock_object_key(txn, &bucket, &key)
             .await
             .map_err(S3Error::internal_error)?;
@@ -553,6 +555,9 @@ impl Repository {
             .await
             .map_err(S3Error::internal_error)?;
 
+        crate::storage::lock_bucket(&txn, &bucket)
+            .await
+            .map_err(S3Error::internal_error)?;
         crate::storage::lock_object_key(&txn, &bucket, &key)
             .await
             .map_err(S3Error::internal_error)?;
@@ -615,6 +620,9 @@ impl Repository {
             .await
             .map_err(S3Error::internal_error)?;
 
+        crate::storage::lock_bucket(&txn, bucket)
+            .await
+            .map_err(S3Error::internal_error)?;
         crate::storage::lock_object_key(&txn, bucket, key)
             .await
             .map_err(S3Error::internal_error)?;

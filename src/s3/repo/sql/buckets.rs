@@ -76,15 +76,68 @@ impl Repository {
 
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn delete_bucket(&self, name: &str) -> S3Result<()> {
-        entity::bucket::Entity::delete_by_id(name)
-            .exec(&self.db)
+        let name = name.to_owned();
+        let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
 
-        Ok(())
+        let result: S3Result<()> = async {
+            crate::storage::lock_bucket(&txn, &name)
+                .await
+                .map_err(S3Error::internal_error)?;
+            let exists = entity::bucket::Entity::find_by_id(name.clone())
+                .one(&txn)
+                .await
+                .map_err(S3Error::internal_error)?
+                .is_some();
+            if !exists {
+                return Err(S3Error::new(S3ErrorCode::NoSuchBucket));
+            }
+
+            let object_count = entity::object::Entity::find()
+                .filter(entity::object::Column::BucketId.eq(&name))
+                .count(&txn)
+                .await
+                .map_err(S3Error::internal_error)?;
+            if object_count > 0 {
+                return Err(S3Error::new(S3ErrorCode::BucketNotEmpty));
+            }
+
+            let upload_count = entity::multipart_upload_state::Entity::find()
+                .filter(entity::multipart_upload_state::Column::BucketId.eq(&name))
+                .count(&txn)
+                .await
+                .map_err(S3Error::internal_error)?;
+            if upload_count > 0 {
+                return Err(S3Error::new(S3ErrorCode::BucketNotEmpty));
+            }
+
+            let deleted = entity::bucket::Entity::delete_by_id(name)
+                .exec(&txn)
+                .await
+                .map_err(S3Error::internal_error)?;
+            if deleted.rows_affected == 0 {
+                return Err(S3Error::new(S3ErrorCode::NoSuchBucket));
+            }
+
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                txn.commit().await.map_err(S3Error::internal_error)?;
+                Ok(())
+            }
+            Err(err) => {
+                txn.rollback().await.map_err(S3Error::internal_error)?;
+                Err(err)
+            }
+        }
     }
 
     #[instrument(skip(self), level = "debug", err)]
+    #[cfg(test)]
     pub(crate) async fn get_bucket_object_count(&self, name: &str) -> S3Result<u64> {
         // Count all versions including delete markers. The bucket is not empty
         // when any version exists.
@@ -98,6 +151,7 @@ impl Repository {
     }
 
     #[instrument(skip(self), level = "debug", err)]
+    #[cfg(test)]
     pub(crate) async fn bucket_exists(&self, name: &str) -> S3Result<bool> {
         let bucket_exists = entity::bucket::Entity::find_by_id(name)
             .one(&self.db)

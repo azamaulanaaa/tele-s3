@@ -426,14 +426,38 @@ pub(crate) async fn begin_write(db: &DatabaseConnection) -> Result<DatabaseTrans
     db.begin().await
 }
 
+/// Serialize bucket deletion against bucket-scoped writers on PostgreSQL.
+///
+/// The lock uses its own namespace. Callers take this lock before any
+/// multipart upload or object key lock. SQLite already holds a database-wide
+/// write lock, so this function does nothing there.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) async fn lock_bucket(txn: &DatabaseTransaction, bucket: &str) -> Result<(), DbErr> {
+    #[cfg(feature = "postgres")]
+    if txn.get_database_backend() == DbBackend::Postgres {
+        let bucket = format!("bucket:{bucket}");
+        txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            [bucket.into()],
+        ))
+        .await?;
+
+        return Ok(());
+    }
+
+    let _ = (txn, bucket);
+    Ok(())
+}
+
 /// Serialize writers for one object key on PostgreSQL.
 ///
 /// A plain PostgreSQL transaction does not prevent two writers from reading
 /// the same latest row and then both inserting a latest row. A transaction
 /// advisory lock makes the second writer wait until the first commits. The
 /// lock key is a hash of `bucket/key`, so unrelated keys still run in
-/// parallel. SQLite already holds a database-wide write lock, so this function
-/// does nothing there.
+/// parallel. Callers take [`lock_bucket`] before this lock. SQLite already
+/// holds a database-wide write lock, so this function does nothing there.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) async fn lock_object_key(
     txn: &DatabaseTransaction,
@@ -462,9 +486,10 @@ pub(crate) async fn lock_object_key(
 /// A plain PostgreSQL transaction does not prevent two writers from reading
 /// the same upload state and then updating or deleting it from a stale read.
 /// A transaction advisory lock makes later writers wait until the first
-/// commits. The lock key uses a separate namespace from [`lock_object_key`].
-/// Callers take this lock before an object key lock. SQLite already holds a
-/// database-wide write lock, so this function does nothing there.
+/// commits. The lock key uses a separate namespace from [`lock_bucket`] and
+/// [`lock_object_key`]. Callers take [`lock_bucket`] first, then this lock,
+/// then any object key lock. SQLite already holds a database-wide write lock,
+/// so this function does nothing there.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) async fn lock_multipart_upload(
     txn: &DatabaseTransaction,

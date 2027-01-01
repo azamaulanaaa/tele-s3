@@ -24,10 +24,12 @@
 //! writers in the same way as the redb backend.
 //!
 //! PostgreSQL has no `BEGIN IMMEDIATE`. Two writers could read the same latest
-//! row and then both insert a latest row. Every object write takes a
-//! transaction-level advisory lock on `bucket/key` before it reads the
-//! condition. [`crate::storage::lock_object_key`] does nothing on the other
-//! backends.
+//! row and then both insert a latest row. Bucket-scoped writers take a bucket
+//! advisory lock before any upload or object key lock. The bucket lock covers
+//! bucket deletion, `cas_put_object_txn`, `upsert_object`,
+//! `delete_object_versioned`, multipart upload creation, and multipart
+//! completion. [`crate::storage::lock_bucket`] and
+//! [`crate::storage::lock_object_key`] do nothing on the other backends.
 //!
 //! # Size columns
 //!

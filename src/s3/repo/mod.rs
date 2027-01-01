@@ -212,6 +212,7 @@ impl Repository {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_bucket_object_count(&self, name: &str) -> S3Result<u64> {
         match self {
             Self::Redb(repo) => repo.get_bucket_object_count(name).await,
@@ -220,6 +221,7 @@ impl Repository {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn bucket_exists(&self, name: &str) -> S3Result<bool> {
         match self {
             Self::Redb(repo) => repo.bucket_exists(name).await,
@@ -691,6 +693,7 @@ impl Repository {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_bucket_upload_count(&self, bucket: &str) -> S3Result<u64> {
         match self {
             Self::Redb(repo) => repo.get_bucket_upload_count(bucket).await,
@@ -718,7 +721,7 @@ impl Repository {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn delete_multipart_upload_state(
         &self,
         bucket: &str,

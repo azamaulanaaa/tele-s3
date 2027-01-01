@@ -166,6 +166,7 @@ impl Repository {
     }
 
     #[instrument(skip(self), level = "debug", err)]
+    #[cfg(test)]
     pub(crate) async fn get_bucket_upload_count(&self, bucket: &str) -> S3Result<u64> {
         let bucket = bucket.to_owned();
 
@@ -214,7 +215,7 @@ impl Repository {
     ///
     /// Callers that must keep the state and its references together use
     /// [`Self::delete_multipart_upload_state_releasing_blobs`] instead.
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn delete_multipart_upload_state(
         &self,
