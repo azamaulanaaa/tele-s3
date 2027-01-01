@@ -35,6 +35,18 @@ use crate::backend::{
 /// S3 rejects every part below 5 MiB except the last part.
 const MIN_MULTIPART_PART_SIZE: u64 = 5 * 1024 * 1024;
 
+/// The largest part number S3 accepts.
+const MAX_PART_NUMBER: i32 = 10_000;
+
+/// Reject a part number outside the S3 range.
+fn validate_part_number(part_number: i32) -> S3Result<()> {
+    if (1..=MAX_PART_NUMBER).contains(&part_number) {
+        Ok(())
+    } else {
+        Err(S3Error::new(S3ErrorCode::InvalidArgument))
+    }
+}
+
 /// Check the S3 minimum part size rule.
 ///
 /// Every part except the part with the highest part number must be at least
@@ -105,6 +117,7 @@ impl<B: Backend> TeleS3<B> {
         &self,
         mut req: S3Request<UploadPartInput>,
     ) -> S3Result<S3Response<UploadPartOutput>> {
+        validate_part_number(req.input.part_number)?;
         let _model = self
             .repo
             .get_multipart_upload_state(&req.input.bucket, &req.input.key, &req.input.upload_id)
@@ -627,6 +640,7 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<UploadPartCopyInput>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        validate_part_number(req.input.part_number)?;
         self.repo
             .get_multipart_upload_state(&req.input.bucket, &req.input.key, &req.input.upload_id)
             .await?;
@@ -1091,6 +1105,34 @@ mod tests {
             bytes::Bytes::from_static(b"x"),
         ));
         req
+    }
+
+    fn upload_part_copy_req(
+        upload_id: &str,
+        part_number: i32,
+        copy_source: CopySource,
+    ) -> S3Request<UploadPartCopyInput> {
+        let mut builder = UploadPartCopyInput::builder();
+        builder
+            .set_bucket("b".to_string())
+            .set_key("k".to_string())
+            .set_upload_id(upload_id.to_string())
+            .set_part_number(part_number)
+            .set_copy_source(copy_source);
+        let input = builder.build().expect("upload part copy request");
+        S3Request {
+            input,
+            method: http::Method::PUT,
+            uri: format!("/b/k?partNumber={part_number}&uploadId={upload_id}")
+                .parse()
+                .expect("uri"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::default(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
     }
 
     #[test]
@@ -1825,6 +1867,115 @@ mod tests {
             intents(&svc).await.is_empty(),
             "the released part settles its publish, so no intent must remain"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn upload_part_rejects_invalid_part_numbers_and_accepts_boundaries() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        for part_number in [0, -1, MAX_PART_NUMBER + 1] {
+            let mut req = upload_one_byte_part_req(&upload_id);
+            req.input.part_number = part_number;
+            let err = svc
+                .upload_part_inner(req)
+                .await
+                .expect_err("invalid part number must fail");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+        }
+        let state = svc
+            .repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("state");
+        assert_eq!(state.content, serde_json::json!({}));
+
+        for part_number in [1, MAX_PART_NUMBER] {
+            let mut req = upload_one_byte_part_req(&upload_id);
+            req.input.part_number = part_number;
+            svc.upload_part_inner(req)
+                .await
+                .expect("boundary part number must pass");
+        }
+        let state = svc
+            .repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("state");
+        let parts: BTreeMap<i32, MultipartUploadPart> =
+            serde_json::from_value(state.content).expect("parts");
+        assert!(parts.contains_key(&1));
+        assert!(parts.contains_key(&MAX_PART_NUMBER));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn upload_part_copy_rejects_invalid_part_numbers_and_accepts_boundaries() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        let missing_source = || CopySource::Bucket {
+            bucket: "missing".into(),
+            key: "missing".into(),
+            version_id: None,
+        };
+        for part_number in [0, -1, MAX_PART_NUMBER + 1] {
+            let err = svc
+                .upload_part_copy_inner(upload_part_copy_req(
+                    &upload_id,
+                    part_number,
+                    missing_source(),
+                ))
+                .await
+                .expect_err("invalid part number must fail before the source read");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+        }
+
+        svc.repo
+            .create_bucket("src".into(), None)
+            .await
+            .expect("create source bucket");
+        let blob_id = new_publish_id();
+        let reader: BoxedAsyncReader = Box::pin(futures::io::Cursor::new(b"x".to_vec()));
+        assert_eq!(
+            svc.backend
+                .write(blob_id.clone(), 1, reader)
+                .await
+                .expect("write source"),
+            blob_id
+        );
+        svc.repo
+            .register_new_blob(blob_id.clone(), 1)
+            .await
+            .expect("register source blob");
+        svc.repo
+            .cas_put_object(
+                "src".into(),
+                "obj".into(),
+                ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: None,
+                    content: serde_json::json!({
+                        "item": [{"id": blob_id, "offset": 0, "size": 1}]
+                    }),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::super::repo::PutCondition::None,
+            )
+            .await
+            .expect("seed source object");
+        let source = || CopySource::Bucket {
+            bucket: "src".into(),
+            key: "obj".into(),
+            version_id: None,
+        };
+        for part_number in [1, MAX_PART_NUMBER] {
+            let res = svc
+                .upload_part_copy_inner(upload_part_copy_req(&upload_id, part_number, source()))
+                .await
+                .expect("boundary part number must pass");
+            assert!(res.output.copy_part_result.is_some());
+        }
     }
 
     #[tokio::test]
