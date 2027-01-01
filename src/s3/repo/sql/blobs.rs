@@ -194,9 +194,9 @@ impl Repository {
 
     /// Acquire one more reference for each listed blob.
     ///
-    /// All increments commit together. If any id is claimed for deletion, the
-    /// transaction rolls back. The call fails. A failure on any item leaves no
-    /// reference acquired.
+    /// Every id must already exist and be acquirable. All increments commit
+    /// together. If any id is missing or claimed for deletion, the transaction
+    /// rolls back. The call fails. No reference is acquired.
     #[instrument(skip(self, items), level = "debug", err)]
     pub(crate) async fn acquire_blob_refs(&self, items: &[(String, u64)]) -> S3Result<()> {
         use sea_orm::{DbBackend, Statement};
@@ -211,18 +211,18 @@ impl Repository {
             .map_err(S3Error::internal_error)?;
 
         let result: S3Result<()> = async {
-            for (id, size) in items {
-                let stored = i64::from(Self::checked_size(*size)?);
-                let now = chrono::Local::now().to_utc();
-                let values = [
-                    sea_orm::Value::from(id.clone()),
-                    sea_orm::Value::from(stored),
-                    sea_orm::Value::from(now),
-                ];
+            for (id, _) in items {
+                let values = [sea_orm::Value::from(id.clone())];
                 let sql = match backend {
-                    DbBackend::MySql => "INSERT INTO `s3_blob` (`id`, `size`, `refs`, `created_at`) VALUES (?, ?, 1, ?) ON DUPLICATE KEY UPDATE `refs` = `refs` + 1".to_string(),
-                    DbBackend::Postgres => "INSERT INTO \"s3_blob\" (\"id\", \"size\", \"refs\", \"created_at\") VALUES ($1, $2, 1, $3) ON CONFLICT (\"id\") DO UPDATE SET \"refs\" = \"s3_blob\".\"refs\" + 1".to_string(),
-                    _ => "INSERT INTO \"s3_blob\" (\"id\", \"size\", \"refs\", \"created_at\") VALUES (?, ?, 1, ?) ON CONFLICT (\"id\") DO UPDATE SET \"refs\" = \"s3_blob\".\"refs\" + 1".to_string(),
+                    DbBackend::MySql => {
+                        "UPDATE `s3_blob` SET `refs` = `refs` + 1 WHERE `id` = ?".to_string()
+                    }
+                    DbBackend::Postgres => {
+                        "UPDATE \"s3_blob\" SET \"refs\" = \"refs\" + 1 WHERE \"id\" = $1"
+                            .to_string()
+                    }
+                    _ => "UPDATE \"s3_blob\" SET \"refs\" = \"refs\" + 1 WHERE \"id\" = ?"
+                        .to_string(),
                 };
 
                 txn.execute_raw(Statement::from_sql_and_values(backend, sql, values))
@@ -234,11 +234,18 @@ impl Repository {
                     .await
                     .map_err(S3Error::internal_error)?;
 
-                let acquired = matches!(after, Some(model) if model.refs > 0);
-                if !acquired {
-                    return Err(S3Error::internal_error(std::io::Error::other(format!(
-                        "blob {id} is claimed for deletion; the acquire was rolled back"
-                    ))));
+                match after {
+                    Some(model) if model.refs > 0 => {}
+                    Some(_) => {
+                        return Err(S3Error::internal_error(std::io::Error::other(format!(
+                            "blob {id} is claimed for deletion; the acquire was rolled back"
+                        ))));
+                    }
+                    None => {
+                        return Err(S3Error::internal_error(std::io::Error::other(format!(
+                            "blob {id} is missing and cannot be acquired"
+                        ))));
+                    }
                 }
             }
 

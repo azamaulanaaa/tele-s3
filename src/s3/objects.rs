@@ -3206,9 +3206,9 @@ mod tests {
             .await
             .expect("create bucket");
         svc.repo
-            .acquire_blob_refs(&[(blob_id.clone(), 1)])
+            .register_new_blob(blob_id.clone(), 1)
             .await
-            .expect("acquire the source blob reference");
+            .expect("register the source blob");
         svc.repo
             .cas_put_object(
                 "b".to_string(),
@@ -3272,9 +3272,9 @@ mod tests {
             .await
             .expect("create bucket");
         svc.repo
-            .acquire_blob_refs(&[(blob_id.clone(), 1)])
+            .register_new_blob(blob_id.clone(), 1)
             .await
-            .expect("acquire the source blob reference");
+            .expect("register the source blob");
         svc.repo
             .cas_put_object(
                 "b".to_string(),
@@ -3330,9 +3330,13 @@ mod tests {
             .await
             .expect("create bucket");
         svc.repo
-            .acquire_blob_refs(&[(source_blob.clone(), 1), (old_blob.clone(), 1)])
+            .register_new_blob(source_blob.clone(), 1)
             .await
-            .expect("acquire source and old destination blobs");
+            .expect("register source blob");
+        svc.repo
+            .register_new_blob(old_blob.clone(), 1)
+            .await
+            .expect("register old destination blob");
         svc.repo
             .cas_put_object(
                 "b".to_string(),

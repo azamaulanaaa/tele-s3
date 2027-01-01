@@ -286,9 +286,9 @@ impl Repository {
 
     /// Acquire one more reference for each listed blob.
     ///
-    /// All increments commit together. If any id is claimed for deletion, the
-    /// transaction rolls back. The call fails. A failure on any item leaves no
-    /// reference acquired.
+    /// Every id must already exist and be acquirable. All increments commit
+    /// together. If any id is missing or claimed for deletion, the transaction
+    /// rolls back. The call fails. No reference is acquired.
     #[instrument(skip(self, items), level = "debug", err)]
     pub(crate) async fn acquire_blob_refs(&self, items: &[(String, u64)]) -> S3Result<()> {
         if items.is_empty() {
@@ -302,34 +302,26 @@ impl Repository {
                 let txn = db.begin_write().store()?;
                 {
                     let mut table = txn.open_table(BLOBS).store()?;
-                    for (id, size) in &items {
+                    for (id, _) in &items {
                         if store.fail_blob_insert(id) {
                             return Err(S3Error::internal_error(std::io::Error::other(
                                 "injected blob insert failure",
                             )));
                         }
 
-                        if let Some(mut row) = blob_row(&table, id).store()? {
-                            row.refs += 1;
-                            if row.refs <= 0 {
-                                return Err(S3Error::internal_error(std::io::Error::other(
-                                    format!(
-                                        "blob {id} is claimed for deletion; the acquire was rolled back"
-                                    ),
-                                )));
-                            }
-                            let bytes = encode(&row).store()?;
-                            table.insert(id.as_str(), bytes.as_slice()).store()?;
-                        } else {
-                            let row = BlobRow {
-                                id: id.clone(),
-                                size: Repository::checked_size(*size)?,
-                                refs: 1,
-                                created_at: chrono::Local::now().to_utc(),
-                            };
-                            let bytes = encode(&row).store()?;
-                            table.insert(id.as_str(), bytes.as_slice()).store()?;
+                        let Some(mut row) = blob_row(&table, id).store()? else {
+                            return Err(S3Error::internal_error(std::io::Error::other(format!(
+                                "blob {id} is missing and cannot be acquired"
+                            ))));
+                        };
+                        row.refs += 1;
+                        if row.refs <= 0 {
+                            return Err(S3Error::internal_error(std::io::Error::other(format!(
+                                "blob {id} is claimed for deletion; the acquire was rolled back"
+                            ))));
                         }
+                        let bytes = encode(&row).store()?;
+                        table.insert(id.as_str(), bytes.as_slice()).store()?;
                     }
                 }
                 txn.commit().store()?;
@@ -1206,15 +1198,24 @@ mod tests {
     #[tokio::test]
     async fn acquire_is_all_or_nothing_when_an_item_fails() {
         let repo = repo().await;
+        repo.register_new_blob("good".to_string(), 1)
+            .await
+            .expect("register good blob");
         repo.store.fail_blob_insert_for("bad");
 
         let result = repo
             .acquire_blob_refs(&[("good".to_string(), 1), ("bad".to_string(), 1)])
             .await;
         assert!(result.is_err(), "the failing item must fail the call");
-        assert!(
-            blob_ids(&repo).is_empty(),
-            "no item may be acquired when a later item fails"
+        assert_eq!(
+            repo.blob_ref_count("good").await.expect("good count"),
+            1,
+            "the earlier increment must roll back"
+        );
+        assert_eq!(
+            blob_ids(&repo),
+            ["good"],
+            "only the registered blob row must exist"
         );
     }
 }

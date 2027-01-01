@@ -783,6 +783,37 @@ async fn blob_reference_counts_match_across_backends() {
 }
 
 #[tokio::test]
+async fn blob_acquire_requires_existing_rows_and_is_atomic() {
+    for (name, repo) in backends().await {
+        repo.register_new_blob("live".into(), 1)
+            .await
+            .expect("register blob");
+
+        let err = repo
+            .acquire_blob_refs(&[("live".into(), 1), ("missing".into(), 1)])
+            .await
+            .expect_err("an unknown blob cannot be acquired");
+        assert!(format!("{err:?}").contains("missing"), "{name}: {err:?}");
+
+        let counts = repo
+            .blob_ref_counts(&["live".into(), "missing".into()])
+            .await
+            .expect("ref counts");
+        assert_eq!(counts.get("live"), Some(&1), "{name}");
+        assert_eq!(counts.get("missing"), Some(&0), "{name}");
+
+        repo.acquire_blob_refs(&[("live".into(), 1)])
+            .await
+            .expect("acquire existing blob");
+        assert_eq!(
+            repo.blob_ref_count("live").await.expect("refs"),
+            2,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn publish_intents_match_across_backends() {
     for (name, repo) in backends().await {
         repo.create_bucket("b".into(), None)
