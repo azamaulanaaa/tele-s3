@@ -519,39 +519,119 @@ impl Repository {
     ///    The candidate set is capped at [`Self::BLOB_MAX_CANDIDATES`] ids.
     ///  * Holders are streamed in the same page size in key order. Only one
     ///    page of `content` JSON is in memory at a time.
+    #[cfg(test)]
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn orphan_blob_ids(
         &self,
         older_than: DateTime<Utc>,
     ) -> S3Result<Option<Vec<String>>> {
-        let candidates = self.orphan_blob_candidates(older_than).await?;
-
-        let Some(candidates) = candidates else {
+        let Some(snapshots) = self.orphan_blob_snapshots(older_than).await? else {
             return Ok(None);
         };
 
+        Ok(Some(snapshots.into_iter().map(|(id, _)| id).collect()))
+    }
+
+    /// Return orphan ids with the reference count seen during the scan.
+    pub(crate) async fn orphan_blob_snapshots(
+        &self,
+        older_than: DateTime<Utc>,
+    ) -> S3Result<Option<Vec<(String, i64)>>> {
+        let Some(candidates) = self.orphan_blob_candidates(older_than).await? else {
+            return Ok(None);
+        };
+        let candidate_ids: HashSet<String> = candidates.keys().cloned().collect();
+
         let mut referenced: HashSet<&str> = HashSet::new();
-        self.stream_object_blob_ids(&candidates, &mut referenced)
+        self.stream_object_blob_ids(&candidate_ids, &mut referenced)
             .await?;
-        self.stream_multipart_blob_ids(&candidates, &mut referenced)
+        self.stream_multipart_blob_ids(&candidate_ids, &mut referenced)
             .await?;
 
-        let mut orphans: Vec<String> = candidates
-            .iter()
-            .filter(|id| !referenced.contains(id.as_str()))
-            .cloned()
+        let mut orphans: Vec<(String, i64)> = candidates
+            .into_iter()
+            .filter(|(id, _)| !referenced.contains(id.as_str()))
             .collect();
-        orphans.sort_unstable();
+        orphans.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         Ok(Some(orphans))
     }
 
-    /// Delete orphan blob rows with zero references or an age past `older_than`.
+    /// Claim orphan rows under the age and reference rules.
+    ///
+    /// The claim marks each selected row for deletion before any backend
+    /// delete. It returns `None` when the candidate count exceeds the cap.
     #[instrument(skip(self), level = "debug", err)]
+    pub(crate) async fn claim_orphan_blob_rows(
+        &self,
+        older_than: DateTime<Utc>,
+        recover_stale: bool,
+    ) -> S3Result<Option<Vec<String>>> {
+        let Some(snapshots) = self.orphan_blob_snapshots(older_than).await? else {
+            return Ok(None);
+        };
+        let claimed = self
+            .claim_orphan_blob_snapshot_rows(&snapshots, older_than, recover_stale)
+            .await?;
+        Ok(Some(claimed))
+    }
+
+    /// Claim orphan rows from a prior scan snapshot.
+    ///
+    /// Each row must still hold its snapshotted reference count. Active
+    /// deletion claims are skipped unless `recover_stale` is true and the row
+    /// is old enough for recovery.
+    pub(crate) async fn claim_orphan_blob_snapshot_rows(
+        &self,
+        snapshots: &[(String, i64)],
+        older_than: DateTime<Utc>,
+        recover_stale: bool,
+    ) -> S3Result<Vec<String>> {
+        if snapshots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let snapshots = snapshots.to_vec();
+        self.store
+            .run(move |db| -> S3Result<Vec<String>> {
+                let txn = db.begin_write().store()?;
+                let mut claimed = Vec::new();
+                {
+                    let mut table = txn.open_table(BLOBS).store()?;
+                    for (id, expected_refs) in &snapshots {
+                        let Some(mut row) = blob_row(&table, id).store()? else {
+                            continue;
+                        };
+                        if row.refs != *expected_refs {
+                            continue;
+                        }
+                        if row.refs == BLOB_REF_DELETING {
+                            if recover_stale && row.created_at < older_than {
+                                claimed.push(id.clone());
+                            }
+                            continue;
+                        }
+                        if row.created_at < older_than || row.refs <= 0 {
+                            row.refs = BLOB_REF_DELETING;
+                            let bytes = encode(&row).store()?;
+                            table.insert(id.as_str(), bytes.as_slice()).store()?;
+                            claimed.push(id.clone());
+                        }
+                    }
+                }
+                txn.commit().store()?;
+                claimed.sort_unstable();
+
+                Ok(claimed)
+            })
+            .await
+    }
+
+    /// Delete selected orphan rows that are still claimed for deletion.
+    #[instrument(skip(self, ids), level = "debug", err)]
     pub(crate) async fn delete_orphan_blob_rows(
         &self,
         ids: &[String],
-        older_than: DateTime<Utc>,
+        _older_than: DateTime<Utc>,
     ) -> S3Result<()> {
         for chunk in ids.chunks(Self::BLOB_DELETE_CHUNK) {
             let chunk = chunk.to_vec();
@@ -564,7 +644,7 @@ impl Repository {
                             let Some(row) = blob_row(&table, id).store()? else {
                                 continue;
                             };
-                            if row.created_at < older_than || row.refs <= 0 {
+                            if row.refs == BLOB_REF_DELETING {
                                 table.remove(id.as_str()).store()?;
                             }
                         }
@@ -584,8 +664,8 @@ impl Repository {
     async fn orphan_blob_candidates(
         &self,
         older_than: DateTime<Utc>,
-    ) -> S3Result<Option<HashSet<String>>> {
-        let mut candidates: HashSet<String> = HashSet::new();
+    ) -> S3Result<Option<HashMap<String, i64>>> {
+        let mut candidates: HashMap<String, i64> = HashMap::new();
         let mut cursor: Option<String> = None;
 
         loop {
@@ -621,7 +701,7 @@ impl Repository {
 
             for (id, created_at, refs) in page {
                 if created_at < older_than || refs <= 0 {
-                    candidates.insert(id);
+                    candidates.insert(id, refs);
                 }
             }
 
@@ -860,9 +940,9 @@ mod tests {
 
     async fn reconcile_rows(repo: &Repository, older_than: DateTime<Utc>) -> usize {
         let Some(ids) = repo
-            .orphan_blob_ids(older_than)
+            .claim_orphan_blob_rows(older_than, false)
             .await
-            .expect("orphan blob ids")
+            .expect("claim orphan blob rows")
         else {
             return 0;
         };

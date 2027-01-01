@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use s3s::{S3Error, S3Result};
 use sea_orm::prelude::Expr;
@@ -505,50 +505,146 @@ impl Repository {
     /// upload references it. A released row can retry at any age. This method
     /// does not delete rows. It returns `None` when the candidate count
     /// exceeds the cap.
+    #[cfg(test)]
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn orphan_blob_ids(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
     ) -> S3Result<Option<Vec<String>>> {
-        let candidates = self.orphan_blob_candidates(older_than).await?;
-
-        let Some(candidates) = candidates else {
+        let Some(snapshots) = self.orphan_blob_snapshots(older_than).await? else {
             return Ok(None);
         };
 
-        // Ids of candidates that some holder still points at. Only these and
-        // `candidates` are ever held, both bounded by the cap above.
+        Ok(Some(snapshots.into_iter().map(|(id, _)| id).collect()))
+    }
+
+    /// Return orphan ids with the reference count seen during the scan.
+    pub(crate) async fn orphan_blob_snapshots(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+    ) -> S3Result<Option<Vec<(String, i64)>>> {
+        let Some(candidates) = self.orphan_blob_candidates(older_than).await? else {
+            return Ok(None);
+        };
+        let candidate_ids: HashSet<String> = candidates.keys().cloned().collect();
+
         let mut referenced: HashSet<&str> = HashSet::new();
-        self.stream_object_blob_ids(&candidates, &mut referenced)
+        self.stream_object_blob_ids(&candidate_ids, &mut referenced)
             .await?;
-        self.stream_multipart_blob_ids(&candidates, &mut referenced)
+        self.stream_multipart_blob_ids(&candidate_ids, &mut referenced)
             .await?;
 
-        let mut orphans: Vec<String> = candidates
-            .iter()
-            .filter(|id| !referenced.contains(id.as_str()))
-            .cloned()
+        let mut orphans: Vec<(String, i64)> = candidates
+            .into_iter()
+            .filter(|(id, _)| !referenced.contains(id.as_str()))
             .collect();
-        orphans.sort_unstable();
+        orphans.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         Ok(Some(orphans))
     }
 
-    /// Delete orphan rows with zero references or an age past `older_than`.
+    /// Claim orphan rows under the age and reference rules.
+    ///
+    /// The claim marks each selected row for deletion before any backend
+    /// delete. It returns `None` when the candidate count exceeds the cap.
     #[instrument(skip(self), level = "debug", err)]
+    pub(crate) async fn claim_orphan_blob_rows(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        recover_stale: bool,
+    ) -> S3Result<Option<Vec<String>>> {
+        let Some(snapshots) = self.orphan_blob_snapshots(older_than).await? else {
+            return Ok(None);
+        };
+        let claimed = self
+            .claim_orphan_blob_snapshot_rows(&snapshots, older_than, recover_stale)
+            .await?;
+        Ok(Some(claimed))
+    }
+
+    /// Claim orphan rows from a prior scan snapshot.
+    ///
+    /// Each row must still hold its snapshotted reference count. Active
+    /// deletion claims are skipped unless `recover_stale` is true and the row
+    /// is old enough for recovery.
+    pub(crate) async fn claim_orphan_blob_snapshot_rows(
+        &self,
+        snapshots: &[(String, i64)],
+        older_than: chrono::DateTime<chrono::Utc>,
+        recover_stale: bool,
+    ) -> S3Result<Vec<String>> {
+        if snapshots.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let txn = crate::storage::begin_write(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
+
+        let result: S3Result<Vec<String>> = async {
+            let mut claimed = Vec::new();
+            for (id, expected_refs) in snapshots {
+                let mut query = entity::blob::Entity::update_many()
+                    .col_expr(entity::blob::Column::Refs, Expr::value(BLOB_REF_DELETING))
+                    .filter(entity::blob::Column::Id.eq(id.as_str()))
+                    .filter(entity::blob::Column::Refs.eq(*expected_refs));
+                if *expected_refs == BLOB_REF_DELETING {
+                    if !recover_stale {
+                        continue;
+                    }
+                    query = query.filter(entity::blob::Column::CreatedAt.lt(older_than));
+                } else {
+                    query = query
+                        .filter(entity::blob::Column::Refs.ne(BLOB_REF_DELETING))
+                        .filter(
+                            Condition::any()
+                                .add(entity::blob::Column::CreatedAt.lt(older_than))
+                                .add(entity::blob::Column::Refs.lte(0)),
+                        );
+                }
+                let updated = query.exec(&txn).await.map_err(S3Error::internal_error)?;
+                if updated.rows_affected > 0 {
+                    claimed.push(id.clone());
+                } else if *expected_refs == BLOB_REF_DELETING {
+                    let row = entity::blob::Entity::find_by_id(id.clone())
+                        .one(&txn)
+                        .await
+                        .map_err(S3Error::internal_error)?;
+                    if matches!(row, Some(model) if model.refs == BLOB_REF_DELETING
+                        && model.created_at < older_than)
+                    {
+                        claimed.push(id.clone());
+                    }
+                }
+            }
+            claimed.sort_unstable();
+            Ok(claimed)
+        }
+        .await;
+
+        match result {
+            Ok(claimed) => {
+                txn.commit().await.map_err(S3Error::internal_error)?;
+                Ok(claimed)
+            }
+            Err(err) => {
+                txn.rollback().await.map_err(S3Error::internal_error)?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Delete selected orphan rows that are still claimed for deletion.
+    #[instrument(skip(self, ids), level = "debug", err)]
     pub(crate) async fn delete_orphan_blob_rows(
         &self,
         ids: &[String],
-        older_than: chrono::DateTime<chrono::Utc>,
+        _older_than: chrono::DateTime<chrono::Utc>,
     ) -> S3Result<()> {
         for chunk in ids.chunks(Self::BLOB_DELETE_CHUNK) {
             entity::blob::Entity::delete_many()
                 .filter(entity::blob::Column::Id.is_in(chunk.to_vec()))
-                .filter(
-                    Condition::any()
-                        .add(entity::blob::Column::CreatedAt.lt(older_than))
-                        .add(entity::blob::Column::Refs.lte(0)),
-                )
+                .filter(entity::blob::Column::Refs.eq(BLOB_REF_DELETING))
                 .exec(&self.db)
                 .await
                 .map_err(S3Error::internal_error)?;
@@ -562,14 +658,15 @@ impl Repository {
     async fn orphan_blob_candidates(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
-    ) -> S3Result<Option<HashSet<String>>> {
-        let mut candidates: HashSet<String> = HashSet::new();
+    ) -> S3Result<Option<HashMap<String, i64>>> {
+        let mut candidates: HashMap<String, i64> = HashMap::new();
         let mut cursor: Option<String> = None;
 
         loop {
             let page = entity::blob::Entity::find()
                 .select_only()
                 .column(entity::blob::Column::Id)
+                .column(entity::blob::Column::Refs)
                 .filter(
                     Condition::any()
                         .add(entity::blob::Column::CreatedAt.lt(older_than))
@@ -580,18 +677,20 @@ impl Repository {
                 })
                 .order_by_asc(entity::blob::Column::Id)
                 .limit(Self::BLOB_SCAN_BATCH)
-                .into_tuple::<String>()
+                .into_tuple::<(String, i64)>()
                 .all(&self.db)
                 .await
                 .map_err(S3Error::internal_error)?;
 
             let last = match page.last() {
-                Some(last) => last.clone(),
+                Some((last, _)) => last.clone(),
                 None => break,
             };
-            cursor = Some(last.clone());
+            cursor = Some(last);
 
-            candidates.extend(page);
+            for (id, refs) in page {
+                candidates.insert(id, refs);
+            }
 
             if candidates.len() as u64 > Self::BLOB_MAX_CANDIDATES {
                 tracing::warn!(

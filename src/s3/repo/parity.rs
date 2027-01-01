@@ -894,6 +894,14 @@ async fn orphan_blob_reconciliation_matches_across_backends() {
         repo.register_new_blob("orphan".into(), 1)
             .await
             .expect("register orphan");
+        repo.register_new_blob("kept".into(), 1)
+            .await
+            .expect("register kept");
+        let mut kept = write("kept-etag");
+        kept.content = content_for("kept");
+        repo.cas_put_object("b".into(), "kept".into(), kept, PutCondition::None)
+            .await
+            .expect("put kept object");
         let older_than = Utc::now() + Duration::hours(1);
         let ids = repo
             .orphan_blob_ids(older_than)
@@ -901,10 +909,29 @@ async fn orphan_blob_reconciliation_matches_across_backends() {
             .expect("orphan blob ids")
             .expect("not skipped");
         assert_eq!(ids, ["orphan"], "{name}");
-        repo.delete_orphan_blob_rows(&ids, older_than)
+        let claimed = repo
+            .claim_orphan_blob_rows(older_than, false)
             .await
-            .expect("delete orphan rows");
+            .expect("claim orphan rows")
+            .expect("not skipped");
+        assert_eq!(claimed, ["orphan"], "{name}");
+        let err = repo
+            .acquire_blob_refs(&[("orphan".into(), 1)])
+            .await
+            .expect_err("a claimed orphan cannot be acquired");
+        assert!(
+            format!("{err:?}").contains("claimed for deletion"),
+            "{name}: {err:?}"
+        );
+        repo.delete_orphan_blob_rows(&claimed, older_than)
+            .await
+            .expect("delete claimed orphan rows");
         assert_eq!(repo.blob_ref_count("orphan").await.expect("refs"), 0);
+        assert_eq!(
+            repo.blob_ref_count("kept").await.expect("refs"),
+            1,
+            "{name}"
+        );
 
         repo.register_new_blob("young-live".into(), 1)
             .await
@@ -915,12 +942,127 @@ async fn orphan_blob_reconciliation_matches_across_backends() {
         repo.release_blob_refs(&["young-released".into()])
             .await
             .expect("release young blob");
+        let young_than = Utc::now() - Duration::hours(1);
         let ids = repo
-            .orphan_blob_ids(Utc::now() - Duration::hours(1))
+            .orphan_blob_ids(young_than)
             .await
             .expect("young rows are spared")
             .expect("not skipped");
         assert_eq!(ids, ["young-released"], "{name}");
+        let claimed = repo
+            .claim_orphan_blob_rows(young_than, false)
+            .await
+            .expect("claim young released row")
+            .expect("not skipped");
+        assert_eq!(claimed, ["young-released"], "{name}");
+        repo.delete_orphan_blob_rows(&claimed, young_than)
+            .await
+            .expect("delete claimed young row");
+    }
+}
+
+#[tokio::test]
+async fn blob_claim_skips_changed_refs_and_active_sentinel() {
+    for (name, repo) in backends().await {
+        repo.register_new_blob("changing".into(), 1)
+            .await
+            .expect("register changing");
+        repo.release_blob_refs(&["changing".into()])
+            .await
+            .expect("release changing");
+        repo.register_new_blob("active".into(), 1)
+            .await
+            .expect("register active");
+        repo.release_blob_refs(&["active".into()])
+            .await
+            .expect("release active");
+        let claimed = repo
+            .claim_released_blob_rows(&["active".into()])
+            .await
+            .expect("claim active");
+        assert_eq!(claimed, ["active"], "{name}");
+
+        let snapshots = repo
+            .orphan_blob_snapshots(Utc::now() + Duration::hours(1))
+            .await
+            .expect("snapshots")
+            .expect("not skipped");
+        assert_eq!(
+            snapshots,
+            [
+                ("active".to_string(), i64::MIN),
+                ("changing".to_string(), 0)
+            ],
+            "{name}"
+        );
+        repo.acquire_blob_refs(&[("changing".into(), 1)])
+            .await
+            .expect("acquire changed row");
+
+        let claimed = repo
+            .claim_orphan_blob_snapshot_rows(&snapshots, Utc::now() - Duration::hours(1), false)
+            .await
+            .expect("claim snapshot");
+        assert!(claimed.is_empty(), "{name}: {claimed:?}");
+        assert_eq!(
+            repo.blob_ref_count("changing").await.expect("changed refs"),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            repo.blob_ref_count("active").await.expect("active refs"),
+            i64::MIN,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_sentinel_orphan_is_recovered_across_backends() {
+    for (name, repo) in backends().await {
+        repo.register_new_blob("stale".into(), 1)
+            .await
+            .expect("register stale");
+        repo.release_blob_refs(&["stale".into()])
+            .await
+            .expect("release stale");
+        let claimed = repo
+            .claim_released_blob_rows(&["stale".into()])
+            .await
+            .expect("claim stale");
+        assert_eq!(claimed, ["stale"], "{name}");
+
+        let older_than = Utc::now() + Duration::hours(1);
+        let claimed = repo
+            .claim_orphan_blob_rows(older_than, false)
+            .await
+            .expect("runtime claim skips stale sentinel")
+            .expect("not skipped");
+        assert!(claimed.is_empty(), "{name}: {claimed:?}");
+        assert_eq!(
+            repo.blob_ref_count("stale").await.expect("stale refs"),
+            i64::MIN,
+            "{name}"
+        );
+        let claimed = repo
+            .claim_orphan_blob_rows(older_than, true)
+            .await
+            .expect("startup claim recovers stale sentinel")
+            .expect("not skipped");
+        assert_eq!(claimed, ["stale"], "{name}");
+        assert_eq!(
+            repo.blob_ref_count("stale").await.expect("stale refs"),
+            i64::MIN,
+            "{name}"
+        );
+        repo.delete_orphan_blob_rows(&claimed, older_than)
+            .await
+            .expect("delete stale sentinel");
+        assert_eq!(
+            repo.blob_ref_count("stale").await.expect("refs"),
+            0,
+            "{name}"
+        );
     }
 }
 

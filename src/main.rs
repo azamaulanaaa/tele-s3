@@ -572,7 +572,7 @@ async fn main() -> anyhow::Result<()> {
         //
         // Blob rows left behind by an interrupted publish are invisible to
         // every listing and nothing else reclaims them.
-        let orphan_blobs = match teles3.reconcile_orphan_blobs().await {
+        let orphan_blobs = match teles3.reconcile_orphan_blobs_at_startup().await {
             Ok(0) => ReconcilerOutcome::Completed { affected: 0 },
             Ok(reconciled) => {
                 tracing::info!(reconciled, "reconciled orphaned blob rows");

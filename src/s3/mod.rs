@@ -253,19 +253,43 @@ impl<B: Backend> TeleS3<B> {
     /// available for a later pass. Only confirmed deletes drop rows. The pass
     /// returns an error when any backend delete fails.
     ///
+    /// The code claims each selected row for deletion before the backend
+    /// delete. A concurrent acquire rejects claimed rows. Runtime calls do not
+    /// recover rows that another delete process already claimed.
+    ///
     /// # Errors
     ///
     /// Returns an error when a metadata store read or write fails.
     /// Returns an error when a backend delete fails.
     /// The failure is not fatal. The caller logs the error and continues start-up.
     pub async fn reconcile_orphan_blobs(&self) -> S3Result<usize> {
+        self.reconcile_orphan_blobs_with_recovery(false).await
+    }
+
+    /// Delete orphan backend blobs at start-up and recover stale claims.
+    ///
+    /// This pass also recovers old rows left at the deletion claim sentinel by
+    /// an interrupted start-up delete. Use it only during start-up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a metadata store read or write fails.
+    /// Returns an error when a backend delete fails.
+    pub async fn reconcile_orphan_blobs_at_startup(&self) -> S3Result<usize> {
+        self.reconcile_orphan_blobs_with_recovery(true).await
+    }
+
+    async fn reconcile_orphan_blobs_with_recovery(&self, recover_stale: bool) -> S3Result<usize> {
         let observed_generation = self.pending_blob_cleanup.load(Ordering::SeqCst);
 
         // Anything younger than this may still belong to a write that has
         // not finished publishing.
         let older_than = chrono::Local::now().to_utc() - ORPHAN_BLOB_MIN_AGE;
 
-        let ids = self.repo.orphan_blob_ids(older_than).await?;
+        let ids = self
+            .repo
+            .claim_orphan_blob_rows(older_than, recover_stale)
+            .await?;
         self.reconcile_orphan_blob_ids(ids, older_than, observed_generation)
             .await
     }
@@ -1625,7 +1649,7 @@ mod tests {
             created_at,
         });
 
-        svc.reconcile_orphan_blobs()
+        svc.reconcile_orphan_blobs_at_startup()
             .await
             .expect_err("a failed backend delete must fail the pass");
         assert_eq!(
@@ -1635,7 +1659,12 @@ mod tests {
         );
 
         svc.backend.fail_deletes(false);
-        assert_eq!(svc.reconcile_orphan_blobs().await.expect("reconcile"), 2);
+        assert_eq!(
+            svc.reconcile_orphan_blobs_at_startup()
+                .await
+                .expect("reconcile"),
+            2
+        );
         assert!(
             blob_rows(&svc).await.is_empty(),
             "confirmed deletes must drop the rows"
