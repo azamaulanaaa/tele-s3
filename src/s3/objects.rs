@@ -541,6 +541,12 @@ impl<B: Backend> TeleS3<B> {
             req.input.copy_source_if_unmodified_since.as_ref(),
         )?;
 
+        let source_versioning = self.repo.get_bucket_versioning(src_bucket).await?;
+        let copy_source_version_id = if src_version_id.is_some() || source_versioning.is_some() {
+            Some(model.version_id.clone())
+        } else {
+            None
+        };
         let metadata: Metadata =
             serde_json::from_value(model.content).map_err(S3Error::internal_error)?;
         let size = u64::from(model.size);
@@ -618,12 +624,11 @@ impl<B: Backend> TeleS3<B> {
                 tags,
             };
 
-            let (version_id, released, versioned) = self
+            let (version_id, released, versioned, destination_last_modified) = self
                 .repo
                 .upsert_object(req.input.bucket.clone(), req.input.key.clone(), data)
                 .await?;
             destination_committed = true;
-            let destination_last_modified = chrono::Local::now().to_utc();
 
             self.release_committed_blobs(released, "copy_object").await;
 
@@ -636,6 +641,7 @@ impl<B: Backend> TeleS3<B> {
                     ..Default::default()
                 }),
                 version_id: response_version_id,
+                copy_source_version_id,
                 ..Default::default()
             });
 
@@ -2908,7 +2914,7 @@ mod tests {
             serde_json::from_value(row.content.clone()).expect("valid metadata");
         let blob_id = metadata.item[0].id.clone();
 
-        let (corrupt_version, _, _) = svc
+        let (corrupt_version, _, _, _) = svc
             .repo
             .upsert_object(
                 "b".into(),
@@ -4550,6 +4556,47 @@ mod tests {
             .last_modified
             .expect("last modified");
         assert_ne!(last_modified, chrono_to_timestamp(old_time));
+        assert_eq!(last_modified, chrono_to_timestamp(dst.last_modified));
+        assert_eq!(res.output.copy_source_version_id, None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn copy_reports_source_version_id_and_exact_destination_time() {
+        let svc = test_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        svc.put_object_inner(put_body_req("b", "src", Some(1), b"x".to_vec()))
+            .await
+            .expect("put source");
+        let source_version = svc
+            .repo
+            .latest_version_id("b", "src")
+            .await
+            .expect("version lookup")
+            .expect("source version");
+        let res = svc
+            .copy_object_inner(copy_req("b", "dst", "src"))
+            .await
+            .expect("copy versioned source");
+        let dst = svc.repo.get_object("b", "dst").await.expect("destination");
+        assert_eq!(
+            res.output.copy_source_version_id.as_deref(),
+            Some(source_version.as_str())
+        );
+        let last_modified = res
+            .output
+            .copy_object_result
+            .expect("copy result")
+            .last_modified
+            .expect("last modified");
+        assert_eq!(last_modified, chrono_to_timestamp(dst.last_modified));
     }
 
     #[test]

@@ -435,7 +435,7 @@ impl Repository {
         bucket: String,
         key: String,
         data: ObjectWrite,
-    ) -> S3Result<(String, Vec<String>, bool)> {
+    ) -> S3Result<(String, Vec<String>, bool, DateTime<Utc>)> {
         self.store
             .run(move |db| {
                 let txn = db.begin_write().store()?;
@@ -447,7 +447,8 @@ impl Repository {
                         .versioning_status
                 };
                 let now = chrono::Local::now().to_utc();
-                let result = put_object_internal(&txn, &bucket, &key, data, versioning, now);
+                let result = put_object_internal(&txn, &bucket, &key, data, versioning, now)
+                    .map(|(version_id, removed, versioned)| (version_id, removed, versioned, now));
 
                 match result {
                     Ok(output) => {

@@ -340,7 +340,7 @@ impl Repository {
         bucket: String,
         key: String,
         data: ObjectWrite,
-    ) -> S3Result<(String, Vec<String>, bool)> {
+    ) -> S3Result<(String, Vec<String>, bool, DateTime<Utc>)> {
         match self {
             Self::Redb(repo) => repo.upsert_object(bucket, key, data).await,
             #[cfg(any(feature = "sqlite", feature = "postgres"))]

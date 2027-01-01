@@ -586,7 +586,7 @@ impl Repository {
         bucket: String,
         key: String,
         data: ObjectWrite,
-    ) -> S3Result<(String, Vec<String>, bool)> {
+    ) -> S3Result<(String, Vec<String>, bool, chrono::DateTime<chrono::Utc>)> {
         let txn = crate::storage::begin_write(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
@@ -603,7 +603,8 @@ impl Repository {
         let now = chrono::Local::now().to_utc();
         let result = self
             .put_object_internal(&txn, bucket, key, data, versioning, now)
-            .await;
+            .await
+            .map(|(version_id, removed, versioned)| (version_id, removed, versioned, now));
 
         match result {
             Ok(output) => {
