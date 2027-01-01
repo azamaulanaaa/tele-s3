@@ -914,11 +914,26 @@ impl<B: Backend> TeleS3<B> {
                         if !m.is_delete_marker && !is_marker {
                             all_blob_ids.extend(Self::deleted_blob_ids(&m)?);
                         }
-                        deleted_objects.push(DeletedObject {
-                            key: Some(m.id.clone()),
-                            version_id: Some(m.version_id.clone()),
-                            ..Default::default()
-                        });
+                        if is_marker {
+                            deleted_objects.push(DeletedObject {
+                                key: Some(m.id.clone()),
+                                delete_marker: Some(true),
+                                delete_marker_version_id: Some(m.version_id.clone()),
+                                ..Default::default()
+                            });
+                        } else {
+                            let removed_marker = m.is_delete_marker;
+                            deleted_objects.push(DeletedObject {
+                                key: Some(m.id.clone()),
+                                version_id: Some(m.version_id.clone()),
+                                delete_marker: if removed_marker { Some(true) } else { None },
+                                delete_marker_version_id: if removed_marker {
+                                    Some(m.version_id.clone())
+                                } else {
+                                    None
+                                },
+                            });
+                        }
                     }
                     Ok((None, _)) => {
                         // Idempotent delete of non-existent key: S3 still
@@ -960,15 +975,30 @@ impl<B: Backend> TeleS3<B> {
                     .delete_object_versioned(&req.input.bucket, &obj.key, vid.as_deref())
                     .await
                 {
-                    Ok((Some(m), _)) => {
+                    Ok((Some(m), is_marker)) => {
                         if !m.is_delete_marker {
                             all_blob_ids.extend(Self::deleted_blob_ids(&m)?);
                         }
-                        deleted_objects.push(DeletedObject {
-                            key: Some(m.id.clone()),
-                            version_id: None,
-                            ..Default::default()
-                        });
+                        if is_marker {
+                            deleted_objects.push(DeletedObject {
+                                key: Some(m.id.clone()),
+                                delete_marker: Some(true),
+                                delete_marker_version_id: Some(m.version_id.clone()),
+                                ..Default::default()
+                            });
+                        } else {
+                            let removed_marker = m.is_delete_marker;
+                            deleted_objects.push(DeletedObject {
+                                key: Some(m.id.clone()),
+                                version_id: vid.as_ref().map(|_| m.version_id.clone()),
+                                delete_marker: if removed_marker { Some(true) } else { None },
+                                delete_marker_version_id: if removed_marker {
+                                    Some(m.version_id.clone())
+                                } else {
+                                    None
+                                },
+                            });
+                        }
                     }
                     Ok((None, _)) => {
                         saw_missing = true;
@@ -2188,6 +2218,79 @@ mod tests {
             .await
             .expect("unversioned head must succeed");
         assert_eq!(res.output.version_id, None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn bulk_delete_reports_created_and_removed_delete_markers() {
+        let svc = test_service().await;
+        seed_versions(&svc, &["k"]).await;
+
+        let res = svc
+            .delete_objects_inner(delete_objects_req("b", vec!["k"]))
+            .await
+            .expect("bulk delete");
+        let deleted = res.output.deleted.unwrap_or_default();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].key.as_deref(), Some("k"));
+        assert_eq!(deleted[0].delete_marker, Some(true));
+        assert_eq!(deleted[0].version_id, None);
+        let marker_id = deleted[0]
+            .delete_marker_version_id
+            .clone()
+            .expect("created marker version id");
+        let marker = svc
+            .repo
+            .get_object_version("b", "k", &marker_id)
+            .await
+            .expect("latest marker");
+        assert!(marker.is_delete_marker);
+        assert_eq!(marker.version_id, marker_id);
+
+        let mut req = delete_objects_req("b", vec!["k"]);
+        req.input.delete.objects[0].version_id = Some(marker_id.clone());
+        let res = svc
+            .delete_objects_inner(req)
+            .await
+            .expect("bulk delete marker");
+        let deleted = res.output.deleted.unwrap_or_default();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].version_id.as_deref(), Some(marker_id.as_str()));
+        assert_eq!(deleted[0].delete_marker, Some(true));
+        assert_eq!(
+            deleted[0].delete_marker_version_id.as_deref(),
+            Some(marker_id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn bulk_delete_reports_suspended_explicit_version_id() {
+        let svc = test_service().await;
+        seed_versions(&svc, &["k"]).await;
+        let numbered = svc
+            .repo
+            .get_object("b", "k")
+            .await
+            .expect("versioned object")
+            .version_id;
+        svc.repo
+            .put_bucket_versioning("b", Some("Suspended".into()))
+            .await
+            .expect("suspend versioning");
+
+        let mut req = delete_objects_req("b", vec!["k"]);
+        req.input.delete.objects[0].version_id = Some(numbered.clone());
+        let res = svc
+            .delete_objects_inner(req)
+            .await
+            .expect("bulk delete numbered version");
+        let deleted = res.output.deleted.unwrap_or_default();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].key.as_deref(), Some("k"));
+        assert_eq!(deleted[0].version_id.as_deref(), Some(numbered.as_str()));
+        assert_eq!(deleted[0].delete_marker, None);
+        assert_eq!(deleted[0].delete_marker_version_id, None);
     }
 
     #[tokio::test]
