@@ -407,11 +407,31 @@ fn sql_connect_options(url: String) -> ConnectOptions {
 /// Build SQLite connection options for `url`.
 #[cfg(feature = "sqlite")]
 fn sqlite_connect_options(url: String) -> ConnectOptions {
+    sqlite_options_with(url, None)
+}
+
+/// Build SQLite connection options for a filesystem path.
+#[cfg(feature = "sqlite")]
+fn sqlite_path_connect_options(path: &str) -> ConnectOptions {
+    sqlite_options_with("sqlite::memory:".to_string(), Some(path.to_string()))
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_options_with(url: String, filename: Option<String>) -> ConnectOptions {
     let mut options = sql_connect_options(url);
-    options.map_sqlx_sqlite_opts(|opts| {
-        opts.journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Wal)
+    options.map_sqlx_sqlite_opts(move |opts| {
+        let opts = opts
+            .journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Wal)
             .busy_timeout(SQLITE_BUSY_TIMEOUT)
-            .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Normal)
+            .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Normal);
+        match &filename {
+            Some(path) => opts
+                .filename(path.as_str())
+                .create_if_missing(true)
+                .in_memory(false)
+                .shared_cache(false),
+            None => opts,
+        }
     });
 
     options
@@ -599,13 +619,18 @@ impl MetadataStore {
 
     #[cfg(feature = "sqlite")]
     async fn open_sqlite(path: &str) -> Result<Self, StoreError> {
-        let url = format!("sqlite://{path}?mode=rwc");
-        let db = SeaOrmDatabase::connect(sqlite_connect_options(url))
-            .await
-            .map_err(|source| StoreError::OpenSqlite {
-                path: path.to_string(),
-                source,
-            })?;
+        let options = if path == ":memory:" {
+            sqlite_connect_options("sqlite::memory:".to_string())
+        } else {
+            sqlite_path_connect_options(path)
+        };
+        let db =
+            SeaOrmDatabase::connect(options)
+                .await
+                .map_err(|source| StoreError::OpenSqlite {
+                    path: path.to_string(),
+                    source,
+                })?;
 
         Ok(Self::Sql(Arc::new(db)))
     }
@@ -1015,6 +1040,32 @@ mod tests {
     use redb::ReadableTable;
 
     use super::*;
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_paths_with_url_metacharacters_open_the_exact_file() {
+        use sea_orm::ConnectionTrait;
+
+        let root = std::env::temp_dir().join(format!("tele-s3-sqlite-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("space ?#% dir");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("store ?#%.sqlite");
+        let path_text = path.to_str().expect("the temporary path is UTF-8");
+
+        {
+            let store = MetadataStore::open(DatabaseBackend::Sqlite, path_text)
+                .await
+                .expect("open SQLite path with metacharacters");
+            let MetadataStore::Sql(db) = &store else {
+                panic!("sqlite must return a SQL store");
+            };
+            db.execute_unprepared("CREATE TABLE smoke (id INTEGER)")
+                .await
+                .expect("create smoke table");
+        }
+        assert!(path.exists(), "the exact path must exist");
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn backend_names_parse() {

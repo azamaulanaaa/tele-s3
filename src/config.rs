@@ -475,7 +475,9 @@ impl Config {
             env,
             parse_text,
             &mut warnings,
-        )?;
+        )?
+        .trim()
+        .to_string();
         let database_backend = resolve_database_backend(
             args.database_backend.as_deref(),
             env,
@@ -1343,6 +1345,25 @@ mod tests {
         for raw in ["json", "JSON", " JSON \n"] {
             assert_eq!(LogFormat::parse(raw), Some(LogFormat::Json), "{raw}");
         }
+    }
+
+    #[test]
+    fn database_url_is_trimmed_from_every_source() {
+        let file = FileConfig {
+            database_url: Some("  storage.redb \n".to_string()),
+            ..required_file()
+        };
+        let resolved = resolve_with(empty_args(), &HashMap::new(), file).expect("toml resolves");
+        assert_eq!(resolved.config.database_url, "storage.redb");
+
+        let env = env_map(&[("TELE_S3_DATABASE_URL", "  storage-env.redb \n")]);
+        let resolved = resolve_with(empty_args(), &env, required_file()).expect("env resolves");
+        assert_eq!(resolved.config.database_url, "storage-env.redb");
+
+        let mut args = empty_args();
+        args.database_url = Some(" storage-cli.redb ".to_string());
+        let resolved = resolve_with(args, &HashMap::new(), required_file()).expect("cli resolves");
+        assert_eq!(resolved.config.database_url, "storage-cli.redb");
     }
 
     #[test]
