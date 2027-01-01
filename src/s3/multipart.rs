@@ -24,7 +24,7 @@ use super::helpers::{
     chrono_to_timestamp, metadata_to_json, tagging_header_to_json, verify_checksums,
 };
 use super::objects::{checked_content_length, read_outcome_to_reader, response_size};
-use super::repo::{MultipartCompletion, MultipartUploadStateUpdate, ObjectWrite};
+use super::repo::{MultipartCompletion, MultipartUploadStateUpdate, ObjectWrite, Repository};
 use super::types::{Metadata, MetadataItem, MultipartUploadPart};
 use crate::backend::{
     Backend, ChainReaders, IntegrityDigests, IntegrityReader, ReaderWithHasher, new_publish_id,
@@ -37,6 +37,15 @@ const MIN_MULTIPART_PART_SIZE: u64 = 5 * 1024 * 1024;
 
 /// The largest part number S3 accepts.
 const MAX_PART_NUMBER: i32 = 10_000;
+
+/// Validate an upload part size before it reaches the backend.
+fn validate_part_size(size: u64) -> S3Result<()> {
+    if size == 0 {
+        return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+    }
+    Repository::checked_size(size)?;
+    Ok(())
+}
 
 /// The default and maximum number of parts in one `ListParts` page.
 const MAX_PARTS: i32 = 1000;
@@ -377,10 +386,7 @@ impl<B: Backend> TeleS3<B> {
         }
 
         let size = checked_content_length(req.input.content_length)?;
-
-        if size == 0 {
-            return Err(S3Error::new(S3ErrorCode::InvalidArgument));
-        }
+        validate_part_size(size)?;
 
         let expected_checksums = ExpectedChecksums::new(
             req.input.checksum_crc32.clone(),
@@ -2330,6 +2336,39 @@ mod tests {
             .await
             .expect_err("missing content-length must be rejected");
         assert_eq!(*err.code(), S3ErrorCode::MissingContentLength);
+    }
+
+    #[test]
+    fn part_size_validation_accepts_the_repository_maximum() {
+        let zero = validate_part_size(0).expect_err("zero size must fail");
+        assert_eq!(*zero.code(), S3ErrorCode::InvalidArgument);
+        validate_part_size(u64::from(u32::MAX)).expect("maximum stored size must pass");
+        let oversized =
+            validate_part_size(u64::from(u32::MAX) + 1).expect_err("oversized part must fail");
+        assert_eq!(*oversized.code(), S3ErrorCode::EntityTooLarge);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn oversized_upload_part_fails_before_backend_write_and_intent() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        let mut req = upload_part_req(&upload_id, Some(i64::from(u32::MAX) + 1));
+        req.input.body = Some(s3s::dto::StreamingBlob::from_bytes(
+            bytes::Bytes::from_static(b"x"),
+        ));
+        let err = svc
+            .upload_part_inner(req)
+            .await
+            .expect_err("oversized part must fail");
+        assert_eq!(*err.code(), S3ErrorCode::EntityTooLarge);
+        assert!(blob_rows(&svc).await.is_empty());
+        assert!(intents(&svc).await.is_empty());
+        let state = svc
+            .repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("upload state stays");
+        assert_eq!(state.content, serde_json::json!({}));
     }
 
     #[tokio::test]
