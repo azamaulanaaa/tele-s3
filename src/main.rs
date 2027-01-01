@@ -289,11 +289,12 @@ impl TraceExport {
 /// `timeout`. All four carry the `tele_s3.` prefix. They cannot collide with
 /// another library's metrics in a shared collector.
 ///
-/// Metrics and traces are one decision. No endpoint means no meter provider.
-/// It means no periodic reader. It means no background thread. It means no
-/// tracer provider. Everything the crate records goes through the
-/// process-wide meter. A later scope adds instruments without a second
-/// configuration surface.
+/// Metrics and traces share one endpoint decision. No endpoint means no meter
+/// provider and no tracer provider. Each pipeline can fail to build on its
+/// own. The code installs a meter provider that builds, even when trace
+/// export is off. Everything the crate records goes through the process-wide
+/// meter. A later scope adds instruments without a second configuration
+/// surface.
 fn init_tracing(config: &config::Config) -> Telemetry {
     let format = config.log_format;
     let log_filter = &config.log_filter;
@@ -303,37 +304,43 @@ fn init_tracing(config: &config::Config) -> Telemetry {
         return Telemetry::default();
     };
 
-    // The metric half is built from the same settings, so there is no
-    // configuration in which traces are leaving the process and metrics are
-    // not, or the reverse.
     let metrics = settings.build_meter_pipeline();
-
-    let Some(provider) = settings.build_pipeline() else {
+    install_meter_provider(metrics.as_ref());
+    let traces = settings.build_pipeline();
+    if let Some(provider) = &traces {
+        init_otel_subscriber(format, log_filter, provider.tracer(SERVICE_NAME));
+    } else {
         init_log_subscriber(format, log_filter);
-        return Telemetry {
-            metrics,
-            ..Default::default()
-        };
-    };
+    }
 
-    tracing::info!(
-        telemetry_endpoint = %settings.endpoint,
-        transport = TRACE_TRANSPORT,
-        "exporting traces and metrics over OTLP"
-    );
+    if let Some(message) = export_message(traces.is_some(), metrics.is_some()) {
+        tracing::info!(
+            telemetry_endpoint = %settings.endpoint,
+            transport = TRACE_TRANSPORT,
+            "{message}"
+        );
+    }
 
-    init_otel_subscriber(format, log_filter, provider.tracer(SERVICE_NAME));
+    Telemetry { traces, metrics }
+}
 
+/// Install the meter provider for process-wide metric collection.
+fn install_meter_provider(metrics: Option<&SdkMeterProvider>) {
     // Set globally rather than threaded through every constructor: the
     // backend resolves its instruments once at start-up, and the S3 and
     // reconciler layers a later scope adds will do the same.
-    if let Some(metrics) = &metrics {
+    if let Some(metrics) = metrics {
         opentelemetry::global::set_meter_provider(metrics.clone());
     }
+}
 
-    Telemetry {
-        traces: Some(provider),
-        metrics,
+/// Return the export summary for the installed telemetry pipelines.
+fn export_message(has_traces: bool, has_metrics: bool) -> Option<&'static str> {
+    match (has_traces, has_metrics) {
+        (true, true) => Some("exporting traces and metrics over OTLP"),
+        (true, false) => Some("exporting traces over OTLP"),
+        (false, true) => Some("exporting metrics over OTLP"),
+        (false, false) => None,
     }
 }
 
@@ -893,6 +900,23 @@ mod tests {
             response,
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn export_summary_matches_enabled_pipelines() {
+        assert_eq!(
+            export_message(true, true),
+            Some("exporting traces and metrics over OTLP")
+        );
+        assert_eq!(
+            export_message(true, false),
+            Some("exporting traces over OTLP")
+        );
+        assert_eq!(
+            export_message(false, true),
+            Some("exporting metrics over OTLP")
+        );
+        assert_eq!(export_message(false, false), None);
     }
 
     /// No endpoint means export is off. The code never builds an exporter, a
