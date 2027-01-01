@@ -1494,18 +1494,18 @@ async fn orphan_blob_reconciliation_matches_across_backends() {
             .await
             .expect("put kept object");
         let older_than = Utc::now() + Duration::hours(1);
-        let ids = repo
+        let (ids, remaining) = repo
             .orphan_blob_ids(older_than)
             .await
-            .expect("orphan blob ids")
-            .expect("not skipped");
+            .expect("orphan blob ids");
         assert_eq!(ids, ["orphan"], "{name}");
-        let claimed = repo
+        assert!(!remaining, "{name}");
+        let (claimed, remaining) = repo
             .claim_orphan_blob_rows(older_than, false)
             .await
-            .expect("claim orphan rows")
-            .expect("not skipped");
+            .expect("claim orphan rows");
         assert_eq!(claimed, ["orphan"], "{name}");
+        assert!(!remaining, "{name}");
         let err = repo
             .acquire_blob_refs(&[("orphan".into(), 1)])
             .await
@@ -1534,21 +1534,68 @@ async fn orphan_blob_reconciliation_matches_across_backends() {
             .await
             .expect("release young blob");
         let young_than = Utc::now() - Duration::hours(1);
-        let ids = repo
+        let (ids, remaining) = repo
             .orphan_blob_ids(young_than)
             .await
-            .expect("young rows are spared")
-            .expect("not skipped");
+            .expect("young rows are spared");
         assert_eq!(ids, ["young-released"], "{name}");
-        let claimed = repo
+        assert!(!remaining, "{name}");
+        let (claimed, remaining) = repo
             .claim_orphan_blob_rows(young_than, false)
             .await
-            .expect("claim young released row")
-            .expect("not skipped");
+            .expect("claim young released row");
         assert_eq!(claimed, ["young-released"], "{name}");
+        assert!(!remaining, "{name}");
         repo.delete_orphan_blob_rows(&claimed, young_than)
             .await
             .expect("delete claimed young row");
+    }
+}
+
+#[tokio::test]
+async fn capped_orphan_claim_advances_across_passes() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.register_new_blob("0-referenced".into(), 1)
+            .await
+            .expect("register referenced");
+        let mut kept = write("kept-etag");
+        kept.content = content_for("0-referenced");
+        repo.cas_put_object("b".into(), "kept".into(), kept, PutCondition::None)
+            .await
+            .expect("put referenced object");
+        for id in ["a", "b", "c"] {
+            repo.register_new_blob(id.into(), 1)
+                .await
+                .expect("register orphan");
+        }
+        let older_than = Utc::now() + Duration::hours(1);
+        let (first_ids, remaining) = repo
+            .orphan_blob_ids_with_cap(older_than, 1)
+            .await
+            .expect("capped orphan ids");
+        assert_eq!(first_ids, ["a"], "{name}");
+        assert!(remaining, "{name}");
+
+        for (expected, expected_more) in [("a", true), ("b", true), ("c", false)] {
+            let (claimed, remaining) = repo
+                .claim_orphan_blob_rows_with_cap(older_than, false, 1)
+                .await
+                .expect("capped claim");
+            assert_eq!(claimed, [expected], "{name}");
+            assert_eq!(remaining, expected_more, "{name}");
+            repo.delete_orphan_blob_rows(&claimed, older_than)
+                .await
+                .expect("delete claimed orphan");
+        }
+        let (remaining_ids, remaining) = repo
+            .orphan_blob_ids_with_cap(older_than, 1)
+            .await
+            .expect("empty capped ids");
+        assert!(remaining_ids.is_empty(), "{name}");
+        assert!(!remaining, "{name}");
     }
 }
 
@@ -1573,11 +1620,10 @@ async fn blob_claim_skips_changed_refs_and_active_sentinel() {
             .expect("claim active");
         assert_eq!(claimed, ["active"], "{name}");
 
-        let snapshots = repo
+        let (snapshots, remaining) = repo
             .orphan_blob_snapshots(Utc::now() + Duration::hours(1))
             .await
-            .expect("snapshots")
-            .expect("not skipped");
+            .expect("snapshots");
         assert_eq!(
             snapshots,
             [
@@ -1586,6 +1632,7 @@ async fn blob_claim_skips_changed_refs_and_active_sentinel() {
             ],
             "{name}"
         );
+        assert!(!remaining, "{name}");
         repo.acquire_blob_refs(&[("changing".into(), 1)])
             .await
             .expect("acquire changed row");
@@ -1624,23 +1671,23 @@ async fn stale_sentinel_orphan_is_recovered_across_backends() {
         assert_eq!(claimed, ["stale"], "{name}");
 
         let older_than = Utc::now() + Duration::hours(1);
-        let claimed = repo
+        let (claimed, remaining) = repo
             .claim_orphan_blob_rows(older_than, false)
             .await
-            .expect("runtime claim skips stale sentinel")
-            .expect("not skipped");
+            .expect("runtime claim skips stale sentinel");
         assert!(claimed.is_empty(), "{name}: {claimed:?}");
+        assert!(!remaining, "{name}");
         assert_eq!(
             repo.blob_ref_count("stale").await.expect("stale refs"),
             i64::MIN,
             "{name}"
         );
-        let claimed = repo
+        let (claimed, remaining) = repo
             .claim_orphan_blob_rows(older_than, true)
             .await
-            .expect("startup claim recovers stale sentinel")
-            .expect("not skipped");
+            .expect("startup claim recovers stale sentinel");
         assert_eq!(claimed, ["stale"], "{name}");
+        assert!(!remaining, "{name}");
         assert_eq!(
             repo.blob_ref_count("stale").await.expect("stale refs"),
             i64::MIN,

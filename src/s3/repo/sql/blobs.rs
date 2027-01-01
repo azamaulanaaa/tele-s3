@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use s3s::{S3Error, S3Result};
 use sea_orm::prelude::Expr;
@@ -533,63 +533,131 @@ impl Repository {
     ///
     /// A row qualifies when no object version and no in-progress multipart
     /// upload references it. A released row can retry at any age. This method
-    /// does not delete rows. It returns `None` when the candidate count
-    /// exceeds the cap.
+    /// does not delete rows. The second element is true when more candidates
+    /// remain after the cap.
     #[cfg(test)]
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn orphan_blob_ids(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
-    ) -> S3Result<Option<Vec<String>>> {
-        let Some(snapshots) = self.orphan_blob_snapshots(older_than).await? else {
-            return Ok(None);
-        };
+    ) -> S3Result<(Vec<String>, bool)> {
+        self.orphan_blob_ids_with_cap(older_than, Self::BLOB_MAX_CANDIDATES as usize)
+            .await
+    }
 
-        Ok(Some(snapshots.into_iter().map(|(id, _)| id).collect()))
+    #[cfg(test)]
+    pub(crate) async fn orphan_blob_ids_with_cap(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        cap: usize,
+    ) -> S3Result<(Vec<String>, bool)> {
+        let (snapshots, remaining) = self.orphan_blob_snapshots_with_cap(older_than, cap).await?;
+
+        Ok((snapshots.into_iter().map(|(id, _)| id).collect(), remaining))
     }
 
     /// Return orphan ids with the reference count seen during the scan.
+    #[cfg(test)]
     pub(crate) async fn orphan_blob_snapshots(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
-    ) -> S3Result<Option<Vec<(String, i64)>>> {
-        let Some(candidates) = self.orphan_blob_candidates(older_than).await? else {
-            return Ok(None);
-        };
-        let candidate_ids: HashSet<String> = candidates.keys().cloned().collect();
+    ) -> S3Result<(Vec<(String, i64)>, bool)> {
+        self.orphan_blob_snapshots_with_cap(older_than, Self::BLOB_MAX_CANDIDATES as usize)
+            .await
+    }
 
-        let mut referenced: HashSet<&str> = HashSet::new();
-        self.stream_object_blob_ids(&candidate_ids, &mut referenced)
-            .await?;
-        self.stream_multipart_blob_ids(&candidate_ids, &mut referenced)
-            .await?;
+    async fn orphan_blob_snapshots_with_cap(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        cap: usize,
+    ) -> S3Result<(Vec<(String, i64)>, bool)> {
+        let mut orphans: Vec<(String, i64)> = Vec::new();
+        let mut remaining = false;
+        let mut cursor: Option<String> = None;
 
-        let mut orphans: Vec<(String, i64)> = candidates
-            .into_iter()
-            .filter(|(id, _)| !referenced.contains(id.as_str()))
-            .collect();
-        orphans.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        loop {
+            let page = entity::blob::Entity::find()
+                .select_only()
+                .column(entity::blob::Column::Id)
+                .column(entity::blob::Column::Refs)
+                .filter(
+                    Condition::any()
+                        .add(entity::blob::Column::CreatedAt.lt(older_than))
+                        .add(entity::blob::Column::Refs.lte(0)),
+                )
+                .apply_if(cursor.as_ref(), |query, c| {
+                    query.filter(entity::blob::Column::Id.gt(c))
+                })
+                .order_by_asc(entity::blob::Column::Id)
+                .limit(Self::BLOB_SCAN_BATCH)
+                .into_tuple::<(String, i64)>()
+                .all(&self.db)
+                .await
+                .map_err(S3Error::internal_error)?;
 
-        Ok(Some(orphans))
+            let page_len = page.len();
+            let last = match page.last() {
+                Some((last, _)) => last.clone(),
+                None => break,
+            };
+            cursor = Some(last);
+
+            let candidate_ids: HashSet<String> = page.iter().map(|(id, _)| id.clone()).collect();
+            let mut referenced: HashSet<&str> = HashSet::new();
+            self.stream_object_blob_ids(&candidate_ids, &mut referenced)
+                .await?;
+            self.stream_multipart_blob_ids(&candidate_ids, &mut referenced)
+                .await?;
+
+            for (id, refs) in page {
+                if referenced.contains(id.as_str()) {
+                    continue;
+                }
+                if orphans.len() >= cap {
+                    remaining = true;
+                    break;
+                }
+                orphans.push((id, refs));
+            }
+
+            if remaining || (page_len as u64) < Self::BLOB_SCAN_BATCH {
+                break;
+            }
+        }
+
+        Ok((orphans, remaining))
     }
 
     /// Claim orphan rows under the age and reference rules.
     ///
     /// The claim marks each selected row for deletion before any backend
-    /// delete. It returns `None` when the candidate count exceeds the cap.
+    /// delete. The second element is true when more candidates remain after
+    /// the cap.
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn claim_orphan_blob_rows(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
         recover_stale: bool,
-    ) -> S3Result<Option<Vec<String>>> {
-        let Some(snapshots) = self.orphan_blob_snapshots(older_than).await? else {
-            return Ok(None);
-        };
+    ) -> S3Result<(Vec<String>, bool)> {
+        self.claim_orphan_blob_rows_with_cap(
+            older_than,
+            recover_stale,
+            Self::BLOB_MAX_CANDIDATES as usize,
+        )
+        .await
+    }
+
+    pub(crate) async fn claim_orphan_blob_rows_with_cap(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        recover_stale: bool,
+        cap: usize,
+    ) -> S3Result<(Vec<String>, bool)> {
+        let (snapshots, remaining) = self.orphan_blob_snapshots_with_cap(older_than, cap).await?;
         let claimed = self
             .claim_orphan_blob_snapshot_rows(&snapshots, older_than, recover_stale)
             .await?;
-        Ok(Some(claimed))
+        Ok((claimed, remaining))
     }
 
     /// Claim orphan rows from a prior scan snapshot.
@@ -681,59 +749,6 @@ impl Repository {
         }
 
         Ok(())
-    }
-
-    /// Ids of blob rows that are old enough or released. Returns `None` when
-    /// the set would exceed the reconciliation cap.
-    async fn orphan_blob_candidates(
-        &self,
-        older_than: chrono::DateTime<chrono::Utc>,
-    ) -> S3Result<Option<HashMap<String, i64>>> {
-        let mut candidates: HashMap<String, i64> = HashMap::new();
-        let mut cursor: Option<String> = None;
-
-        loop {
-            let page = entity::blob::Entity::find()
-                .select_only()
-                .column(entity::blob::Column::Id)
-                .column(entity::blob::Column::Refs)
-                .filter(
-                    Condition::any()
-                        .add(entity::blob::Column::CreatedAt.lt(older_than))
-                        .add(entity::blob::Column::Refs.lte(0)),
-                )
-                .apply_if(cursor.as_ref(), |query, c| {
-                    query.filter(entity::blob::Column::Id.gt(c))
-                })
-                .order_by_asc(entity::blob::Column::Id)
-                .limit(Self::BLOB_SCAN_BATCH)
-                .into_tuple::<(String, i64)>()
-                .all(&self.db)
-                .await
-                .map_err(S3Error::internal_error)?;
-
-            let last = match page.last() {
-                Some((last, _)) => last.clone(),
-                None => break,
-            };
-            cursor = Some(last);
-
-            for (id, refs) in page {
-                candidates.insert(id, refs);
-            }
-
-            if candidates.len() as u64 > Self::BLOB_MAX_CANDIDATES {
-                tracing::warn!(
-                    candidates = candidates.len(),
-                    cap = Self::BLOB_MAX_CANDIDATES,
-                    error.type = "reconciliation_cap",
-                    "skipped blob reconciliation: too many candidate blobs to check within the cap"
-                );
-                return Ok(None);
-            }
-        }
-
-        Ok(Some(candidates))
     }
 
     /// Stream every object version. Collect the referenced ids that are among

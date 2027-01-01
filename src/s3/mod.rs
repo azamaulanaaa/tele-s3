@@ -331,9 +331,9 @@ impl<B: Backend> TeleS3<B> {
     /// Delete orphan backend blobs, then delete their metadata rows.
     ///
     /// Run this once at start-up, before the service accepts traffic. The
-    /// pass is bounded. It never fails fatally. The code skips an oversized
-    /// database with a warning. A skipped pass returns `Ok(0)` and keeps
-    /// pending cleanup. The pass does not change publish intents.
+    /// pass is bounded. It processes at most one candidate cap per pass. When
+    /// more candidates remain, the pass marks pending cleanup so a later pass
+    /// continues. The pass does not change publish intents.
     ///
     /// If a backend delete fails, the code restores the row. The row stays
     /// available for a later pass. Only confirmed deletes drop rows. The pass
@@ -372,26 +372,24 @@ impl<B: Backend> TeleS3<B> {
         // not finished publishing.
         let older_than = chrono::Local::now().to_utc() - ORPHAN_BLOB_MIN_AGE;
 
-        let ids = self
+        let (ids, remaining) = self
             .repo
             .claim_orphan_blob_rows(older_than, recover_stale)
             .await?;
-        self.reconcile_orphan_blob_ids(ids, older_than, observed_generation)
+        self.reconcile_orphan_blob_ids(ids, remaining, older_than, observed_generation)
             .await
     }
 
     /// Reconcile one candidate set against the generation seen at start.
     async fn reconcile_orphan_blob_ids(
         &self,
-        ids: Option<Vec<String>>,
+        ids: Vec<String>,
+        remaining: bool,
         older_than: chrono::DateTime<chrono::Utc>,
         observed_generation: u64,
     ) -> S3Result<usize> {
         const BACKEND_DELETE_BATCH: usize = 8;
 
-        let Some(ids) = ids else {
-            return Ok(0);
-        };
         let mut deleted: Vec<String> = Vec::with_capacity(ids.len());
         let mut failed: Vec<String> = Vec::new();
 
@@ -434,6 +432,10 @@ impl<B: Backend> TeleS3<B> {
             return Err(S3Error::internal_error(std::io::Error::other(
                 "backend delete failed for orphan blob rows",
             )));
+        }
+        if remaining {
+            self.mark_blob_cleanup_pending();
+            return Ok(deleted.len());
         }
         let _ = self.pending_blob_cleanup.compare_exchange(
             observed_generation,
@@ -1748,21 +1750,20 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::expect_used)]
-    async fn skipped_orphan_candidates_keep_pending_cleanup() {
+    async fn capped_orphan_candidates_keep_pending_cleanup() {
         let svc = service(true).await;
         svc.mark_blob_cleanup_pending();
         let observed = svc.pending_blob_cleanup.load(Ordering::SeqCst);
         assert!(observed > 0);
 
         let removed = svc
-            .reconcile_orphan_blob_ids(None, chrono::Local::now().to_utc(), observed)
+            .reconcile_orphan_blob_ids(Vec::new(), true, chrono::Local::now().to_utc(), observed)
             .await
-            .expect("skipped pass");
+            .expect("capped pass");
         assert_eq!(removed, 0);
-        assert_eq!(
-            svc.pending_blob_cleanup.load(Ordering::SeqCst),
-            observed,
-            "a skipped pass must keep the pending generation"
+        assert!(
+            svc.pending_blob_cleanup.load(Ordering::SeqCst) > observed,
+            "a capped pass must keep pending cleanup"
         );
     }
 
@@ -1775,7 +1776,7 @@ mod tests {
 
         let older_than = chrono::Local::now().to_utc();
         let removed = svc
-            .reconcile_orphan_blob_ids(Some(Vec::new()), older_than, current - 1)
+            .reconcile_orphan_blob_ids(Vec::new(), false, older_than, current - 1)
             .await
             .expect("clean pass");
         assert_eq!(removed, 0);

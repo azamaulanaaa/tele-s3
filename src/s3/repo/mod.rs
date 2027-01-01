@@ -606,7 +606,7 @@ impl Repository {
     pub(crate) async fn orphan_blob_ids(
         &self,
         older_than: DateTime<Utc>,
-    ) -> S3Result<Option<Vec<String>>> {
+    ) -> S3Result<(Vec<String>, bool)> {
         match self {
             Self::Redb(repo) => repo.orphan_blob_ids(older_than).await,
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -614,11 +614,24 @@ impl Repository {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn orphan_blob_ids_with_cap(
+        &self,
+        older_than: DateTime<Utc>,
+        cap: usize,
+    ) -> S3Result<(Vec<String>, bool)> {
+        match self {
+            Self::Redb(repo) => repo.orphan_blob_ids_with_cap(older_than, cap).await,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => repo.orphan_blob_ids_with_cap(older_than, cap).await,
+        }
+    }
+
     pub(crate) async fn claim_orphan_blob_rows(
         &self,
         older_than: DateTime<Utc>,
         recover_stale: bool,
-    ) -> S3Result<Option<Vec<String>>> {
+    ) -> S3Result<(Vec<String>, bool)> {
         match self {
             Self::Redb(repo) => repo.claim_orphan_blob_rows(older_than, recover_stale).await,
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -627,10 +640,30 @@ impl Repository {
     }
 
     #[cfg(test)]
+    pub(crate) async fn claim_orphan_blob_rows_with_cap(
+        &self,
+        older_than: DateTime<Utc>,
+        recover_stale: bool,
+        cap: usize,
+    ) -> S3Result<(Vec<String>, bool)> {
+        match self {
+            Self::Redb(repo) => {
+                repo.claim_orphan_blob_rows_with_cap(older_than, recover_stale, cap)
+                    .await
+            }
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
+                repo.claim_orphan_blob_rows_with_cap(older_than, recover_stale, cap)
+                    .await
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn orphan_blob_snapshots(
         &self,
         older_than: DateTime<Utc>,
-    ) -> S3Result<Option<Vec<(String, i64)>>> {
+    ) -> S3Result<(Vec<(String, i64)>, bool)> {
         match self {
             Self::Redb(repo) => repo.orphan_blob_snapshots(older_than).await,
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
