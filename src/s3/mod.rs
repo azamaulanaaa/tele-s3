@@ -140,8 +140,6 @@ impl<B: Backend> TeleS3<B> {
     /// bookkeeping failures propagate. The claim is atomic, so an acquire
     /// cannot race the backend delete.
     async fn release_blobs_reporting(&self, ids: Vec<String>) -> S3Result<Vec<String>> {
-        const BACKEND_DELETE_BATCH: usize = 8;
-
         let released = self.repo.release_blob_refs(&ids).await?;
 
         // Candidates are the ids this call released, plus any ids that were
@@ -160,6 +158,32 @@ impl<B: Backend> TeleS3<B> {
                 candidates.push(id.clone());
             }
         }
+
+        self.cleanup_claimed_blob_rows(candidates).await
+    }
+
+    /// Clean up blobs that a metadata transaction already decremented to zero.
+    ///
+    /// This path never decrements a reference. An id that is positive again is
+    /// left untouched.
+    async fn cleanup_released_blobs(&self, ids: Vec<String>) -> S3Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let counts = self.repo.blob_ref_counts(&ids).await?;
+        let candidates: Vec<String> = ids
+            .into_iter()
+            .filter(|id| counts.get(id).copied().unwrap_or(0) <= 0)
+            .collect();
+
+        let _failed = self.cleanup_claimed_blob_rows(candidates).await?;
+
+        Ok(())
+    }
+
+    /// Claim and delete rows whose reference count is zero.
+    async fn cleanup_claimed_blob_rows(&self, candidates: Vec<String>) -> S3Result<Vec<String>> {
+        const BACKEND_DELETE_BATCH: usize = 8;
 
         // Claiming the zero rows replaces the old count re-check. The claim
         // and the acquire guard are atomic, so a re-acquired blob is never

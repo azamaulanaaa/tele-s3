@@ -277,7 +277,7 @@ impl<B: Backend> TeleS3<B> {
 
         // The part row now owns the new blob. Remove any blob the replaced
         // part was the last holder of.
-        self.release_blobs(replaced).await?;
+        self.cleanup_released_blobs(replaced).await?;
         let res = S3Response::new(UploadPartOutput {
             e_tag: Some(ETag::Strong(multipart_upload_part.hash)),
             // Echo verified checksums back so SDKs can confirm the part
@@ -453,7 +453,7 @@ impl<B: Backend> TeleS3<B> {
         // count reached zero; a backend failure leaves their rows for a
         // later retry.
         if !released.is_empty() {
-            self.release_blobs(released).await?;
+            self.cleanup_released_blobs(released).await?;
         }
 
         let response_version_id = if versioned { Some(version_id) } else { None };
@@ -505,7 +505,7 @@ impl<B: Backend> TeleS3<B> {
 
         // Released parts may be shared with other objects; only
         // unreferenced blobs are removed from the backend.
-        self.release_blobs(released).await?;
+        self.cleanup_released_blobs(released).await?;
 
         Ok(S3Response::new(AbortMultipartUploadOutput::default()))
     }
@@ -829,7 +829,7 @@ impl<B: Backend> TeleS3<B> {
         };
         // The part row now owns the new references. Remove any blob the
         // replaced part was the last holder of.
-        self.release_blobs(replaced).await?;
+        self.cleanup_released_blobs(replaced).await?;
 
         let res = S3Response::new(UploadPartCopyOutput {
             copy_part_result: Some(CopyPartResult {
@@ -1347,6 +1347,79 @@ mod tests {
                 .expect("second ref count"),
             1,
             "the stored part must own the new blob"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn abort_cleanup_keeps_a_reacquired_blob() {
+        let (svc, upload_id) = test_service_with_upload().await;
+        svc.upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect("upload part");
+        let state = svc
+            .repo
+            .get_multipart_upload_state("b", "k", &upload_id)
+            .await
+            .expect("read upload state");
+        let blob_id = upload_blob_ids(&state.content)
+            .into_iter()
+            .next()
+            .expect("part blob id");
+
+        let released = svc
+            .repo
+            .delete_multipart_upload_state_releasing_blobs("b", "k", &upload_id, |content| {
+                Ok(upload_blob_ids(content))
+            })
+            .await
+            .expect("abort state")
+            .expect("upload state");
+        assert_eq!(released, std::slice::from_ref(&blob_id));
+        svc.repo
+            .acquire_blob_refs(&[(blob_id.clone(), 1)])
+            .await
+            .expect("reacquire blob");
+
+        svc.cleanup_released_blobs(released)
+            .await
+            .expect("cleanup released blobs");
+        assert_eq!(
+            svc.repo.blob_ref_count(&blob_id).await.expect("ref count"),
+            1,
+            "cleanup must not decrement a reacquired blob"
+        );
+        assert!(
+            matches!(
+                svc.backend
+                    .read(blob_id.clone(), 0, None)
+                    .await
+                    .expect("read blob"),
+                ReadOutcome::Present(_)
+            ),
+            "cleanup must keep the reacquired bytes"
+        );
+
+        let released = svc
+            .repo
+            .release_blob_refs(std::slice::from_ref(&blob_id))
+            .await
+            .expect("release blob");
+        assert_eq!(released, std::slice::from_ref(&blob_id));
+        svc.cleanup_released_blobs(vec![blob_id.clone()])
+            .await
+            .expect("cleanup zero blob");
+        assert_eq!(
+            svc.repo.blob_ref_count(&blob_id).await.expect("ref count"),
+            0,
+            "zero refs must stay zero"
+        );
+        assert!(
+            matches!(
+                svc.backend.read(blob_id, 0, None).await.expect("read blob"),
+                ReadOutcome::Missing
+            ),
+            "zero-ref cleanup must delete the backend bytes"
         );
     }
 
