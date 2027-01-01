@@ -1,3 +1,8 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
 use s3s::{
     S3, S3Error, S3Request, S3Response, S3Result,
     dto::{
@@ -39,6 +44,7 @@ mod types;
 pub struct TeleS3<B: Backend> {
     pub(crate) backend: B,
     pub(crate) repo: repo::Repository,
+    pending_blob_cleanup: Arc<AtomicU64>,
 }
 
 /// Age a blob must reach before the start-up reconciler may consider its row garbage. Long enough that a write still in flight can never be undone.
@@ -100,7 +106,21 @@ impl<B: Backend> TeleS3<B> {
     pub async fn init(backend: B, store: MetadataStore) -> Result<Self, StoreError> {
         let repo = repo::Repository::init(store).await?;
 
-        Ok(Self { backend, repo })
+        Ok(Self {
+            backend,
+            repo,
+            pending_blob_cleanup: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Return true when a backend delete left pending blob cleanup.
+    fn has_pending_blob_cleanup(&self) -> bool {
+        self.pending_blob_cleanup.load(Ordering::SeqCst) != 0
+    }
+
+    /// Mark pending blob cleanup after a failure.
+    fn mark_blob_cleanup_pending(&self) {
+        self.pending_blob_cleanup.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Release metadata references and delete zero-count backend blobs.
@@ -167,8 +187,18 @@ impl<B: Backend> TeleS3<B> {
             }
         }
 
+        if !failed.is_empty() {
+            self.mark_blob_cleanup_pending();
+        }
+
         let row_delete = self.repo.delete_released_blob_rows(&deleted).await;
         let restore = self.repo.restore_released_blob_rows(&failed).await;
+        if row_delete.is_err() {
+            self.mark_blob_cleanup_pending();
+        }
+        if restore.is_err() {
+            self.mark_blob_cleanup_pending();
+        }
         row_delete?;
         restore?;
 
@@ -216,7 +246,8 @@ impl<B: Backend> TeleS3<B> {
     ///
     /// Run this once at start-up, before the service accepts traffic. The
     /// pass is bounded. It never fails fatally. The code skips an oversized
-    /// database with a warning. The pass does not change publish intents.
+    /// database with a warning. A skipped pass returns `Ok(0)` and keeps
+    /// pending cleanup. The pass does not change publish intents.
     ///
     /// If a backend delete fails, the code restores the row. The row stays
     /// available for a later pass. Only confirmed deletes drop rows. The pass
@@ -228,13 +259,29 @@ impl<B: Backend> TeleS3<B> {
     /// Returns an error when a backend delete fails.
     /// The failure is not fatal. The caller logs the error and continues start-up.
     pub async fn reconcile_orphan_blobs(&self) -> S3Result<usize> {
-        const BACKEND_DELETE_BATCH: usize = 8;
+        let observed_generation = self.pending_blob_cleanup.load(Ordering::SeqCst);
 
         // Anything younger than this may still belong to a write that has
         // not finished publishing.
         let older_than = chrono::Local::now().to_utc() - ORPHAN_BLOB_MIN_AGE;
 
         let ids = self.repo.orphan_blob_ids(older_than).await?;
+        self.reconcile_orphan_blob_ids(ids, older_than, observed_generation)
+            .await
+    }
+
+    /// Reconcile one candidate set against the generation seen at start.
+    async fn reconcile_orphan_blob_ids(
+        &self,
+        ids: Option<Vec<String>>,
+        older_than: chrono::DateTime<chrono::Utc>,
+        observed_generation: u64,
+    ) -> S3Result<usize> {
+        const BACKEND_DELETE_BATCH: usize = 8;
+
+        let Some(ids) = ids else {
+            return Ok(0);
+        };
         let mut deleted: Vec<String> = Vec::with_capacity(ids.len());
         let mut failed: Vec<String> = Vec::new();
 
@@ -246,6 +293,7 @@ impl<B: Backend> TeleS3<B> {
                 match result {
                     Ok(()) => deleted.push(id.clone()),
                     Err(err) => {
+                        self.mark_blob_cleanup_pending();
                         tracing::warn!(
                             blob_id = %id,
                             error.type = "backend_delete",
@@ -258,16 +306,31 @@ impl<B: Backend> TeleS3<B> {
             }
         }
 
-        self.repo.restore_released_blob_rows(&failed).await?;
-        self.repo
+        let restore = self.repo.restore_released_blob_rows(&failed).await;
+        let delete_rows = self
+            .repo
             .delete_orphan_blob_rows(&deleted, older_than)
-            .await?;
+            .await;
+        if restore.is_err() {
+            self.mark_blob_cleanup_pending();
+        }
+        if delete_rows.is_err() {
+            self.mark_blob_cleanup_pending();
+        }
+        restore?;
+        delete_rows?;
 
         if !failed.is_empty() {
             return Err(S3Error::internal_error(std::io::Error::other(
                 "backend delete failed for orphan blob rows",
             )));
         }
+        let _ = self.pending_blob_cleanup.compare_exchange(
+            observed_generation,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
 
         Ok(deleted.len())
     }
@@ -1401,6 +1464,7 @@ mod tests {
             .await
             .expect_err("failed backend delete must fail the request");
         assert_eq!(*err.code(), s3s::S3ErrorCode::InternalError);
+        assert!(svc.has_pending_blob_cleanup());
         assert_eq!(
             blob_rows(&svc).await,
             [0],
@@ -1411,9 +1475,76 @@ mod tests {
         svc.delete_object_inner(delete_object_req("b", "k"))
             .await
             .expect("retry succeeds");
+        assert!(!svc.has_pending_blob_cleanup());
         assert!(
             blob_rows(&svc).await.is_empty(),
             "retry must delete the pending released row"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn missing_delete_skips_reconcile_when_no_cleanup_is_pending() {
+        let svc = service(true).await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.repo.redb_store().seed_blob(&BlobRow {
+            id: "old-orphan".into(),
+            size: 1,
+            refs: 0,
+            created_at: chrono::Local::now().to_utc() - chrono::Duration::hours(2),
+        });
+
+        svc.delete_object_inner(delete_object_req("b", "missing"))
+            .await
+            .expect("a missing key delete must not run cleanup");
+        assert!(!svc.has_pending_blob_cleanup());
+        assert_eq!(
+            blob_rows(&svc).await,
+            [0],
+            "the old orphan row must stay untouched"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn skipped_orphan_candidates_keep_pending_cleanup() {
+        let svc = service(true).await;
+        svc.mark_blob_cleanup_pending();
+        let observed = svc.pending_blob_cleanup.load(Ordering::SeqCst);
+        assert!(observed > 0);
+
+        let removed = svc
+            .reconcile_orphan_blob_ids(None, chrono::Local::now().to_utc(), observed)
+            .await
+            .expect("skipped pass");
+        assert_eq!(removed, 0);
+        assert_eq!(
+            svc.pending_blob_cleanup.load(Ordering::SeqCst),
+            observed,
+            "a skipped pass must keep the pending generation"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn stale_reconcile_generation_keeps_pending_cleanup() {
+        let svc = service(false).await;
+        svc.mark_blob_cleanup_pending();
+        let current = svc.pending_blob_cleanup.load(Ordering::SeqCst);
+
+        let older_than = chrono::Local::now().to_utc();
+        let removed = svc
+            .reconcile_orphan_blob_ids(Some(Vec::new()), older_than, current - 1)
+            .await
+            .expect("clean pass");
+        assert_eq!(removed, 0);
+        assert_eq!(
+            svc.pending_blob_cleanup.load(Ordering::SeqCst),
+            current,
+            "a concurrent failure increment must survive a stale clear"
         );
     }
 

@@ -539,7 +539,10 @@ impl Repository {
         }
     }
 
-    pub(crate) async fn orphan_blob_ids(&self, older_than: DateTime<Utc>) -> S3Result<Vec<String>> {
+    pub(crate) async fn orphan_blob_ids(
+        &self,
+        older_than: DateTime<Utc>,
+    ) -> S3Result<Option<Vec<String>>> {
         match self {
             Self::Redb(repo) => repo.orphan_blob_ids(older_than).await,
             #[cfg(any(feature = "sqlite", feature = "postgres"))]

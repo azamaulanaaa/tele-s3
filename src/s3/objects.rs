@@ -356,24 +356,25 @@ impl<B: Backend> TeleS3<B> {
             serde_json::to_value(&content).map_err(S3Error::internal_error)?
         };
 
-        // For versioned buckets we keep old versions; don't release their blobs.
+        // Enabled versioning keeps old versions. Other modes replace the null
+        // row.
         let versioning_status = self.repo.get_bucket_versioning(&req.input.bucket).await?;
         let is_versioned = versioning_status.is_some();
 
-        let delete_old_future = if is_versioned {
-            None
-        } else {
-            match self
-                .replaced_object(&req.input.bucket, &req.input.key)
-                .await?
-            {
-                Some(model) => {
-                    let metadata: Metadata =
-                        serde_json::from_value(model.content).map_err(S3Error::internal_error)?;
-                    Some(self.release_blobs(metadata.item.into_iter().map(|v| v.id).collect()))
-                }
-                None => None,
+        let old_object = self
+            .overwritten_object(
+                &req.input.bucket,
+                &req.input.key,
+                versioning_status.as_deref(),
+            )
+            .await?;
+        let delete_old_future = match old_object {
+            Some(model) => {
+                let metadata: Metadata =
+                    serde_json::from_value(model.content).map_err(S3Error::internal_error)?;
+                Some(self.release_blobs(metadata.item.into_iter().map(|v| v.id).collect()))
             }
+            None => None,
         };
 
         let tags = tagging_header_to_json(req.input.tagging.as_deref())?;
@@ -453,6 +454,29 @@ impl<B: Backend> TeleS3<B> {
         Ok(res)
     }
 
+    /// Return the old object row that an overwrite removes.
+    ///
+    /// Enabled versioning keeps all old rows. Suspended versioning replaces
+    /// the `null` row. An unversioned bucket replaces the latest row. A
+    /// missing row or a delete marker releases nothing.
+    pub(super) async fn overwritten_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        versioning_status: Option<&str>,
+    ) -> S3Result<Option<crate::storage::ObjectRow>> {
+        match versioning_status {
+            Some("Enabled") => Ok(None),
+            Some("Suspended") => match self.repo.get_object_version(bucket, key, "null").await {
+                Ok(model) if !model.is_delete_marker => Ok(Some(model)),
+                Ok(_) => Ok(None),
+                Err(err) if *err.code() == S3ErrorCode::NoSuchKey => Ok(None),
+                Err(err) => Err(err),
+            },
+            _ => self.replaced_object(bucket, key).await,
+        }
+    }
+
     /// The latest object a copy is about to replace, or `None` when the destination key holds nothing to release.
     ///
     /// `get_object` reports absence as `Err(NoSuchKey)` rather than `Ok(None)`. "The key is empty" and "the read failed" arrive on the same error channel. Folding both into the old `if let Ok(..)` skipped the blob release on every repository failure. That leaked the previous object's blob references. Propagating both turns every copy onto a fresh key into a client-visible error.
@@ -495,6 +519,10 @@ impl<B: Backend> TeleS3<B> {
             self.repo.get_object(src_bucket, src_key).await?
         };
 
+        if model.is_delete_marker {
+            return Err(S3Error::new(S3ErrorCode::NoSuchKey));
+        }
+
         let metadata: Metadata =
             serde_json::from_value(model.content).map_err(S3Error::internal_error)?;
         let size = u64::from(model.size);
@@ -525,17 +553,21 @@ impl<B: Backend> TeleS3<B> {
             // Absence is a normal outcome here (copying onto a key that does not
             // exist yet) and must stay a silent no-op; a failed read must not.
             let old_object = self
-                .replaced_object(&req.input.bucket, &req.input.key)
+                .overwritten_object(
+                    &req.input.bucket,
+                    &req.input.key,
+                    versioning_status.as_deref(),
+                )
                 .await?;
 
-            let delete_old_future = if is_versioned {
-                None
-            } else if let Some(old) = old_object {
-                let old_metadata: Metadata =
-                    serde_json::from_value(old.content).map_err(S3Error::internal_error)?;
-                Some(self.release_blobs(old_metadata.item.into_iter().map(|v| v.id).collect()))
-            } else {
-                None
+            let delete_old_future = match old_object {
+                Some(old) => {
+                    let old_metadata: Metadata =
+                        serde_json::from_value(old.content).map_err(S3Error::internal_error)?;
+                    let ids: Vec<_> = old_metadata.item.into_iter().map(|v| v.id).collect();
+                    Some(self.release_blobs(ids))
+                }
+                None => None,
             };
 
             let is_replace = req
@@ -563,16 +595,9 @@ impl<B: Backend> TeleS3<B> {
                 model.content_type.clone()
             };
 
-            let checksums = if is_replace {
-                // New metadata implies new object semantics; do not carry
-                // stale checksums unless the caller also supplies them
-                // (CopyObject does not carry checksum headers, so clear).
-                serde_json::json!({})
-            } else {
-                // The bytes are identical on a metadata-level copy, so the
-                // source checksums remain valid for the destination.
-                model.checksums.clone()
-            };
+            // The bytes are identical on a copy, so source checksums remain
+            // valid even when the metadata directive replaces metadata.
+            let checksums = model.checksums.clone();
 
             // TaggingDirective defaults to COPY; REPLACE takes x-amz-tagging.
             let is_tag_replace = req
@@ -600,6 +625,7 @@ impl<B: Backend> TeleS3<B> {
                 .repo
                 .upsert_object(req.input.bucket.clone(), req.input.key.clone(), data)
                 .await?;
+            let destination_last_modified = chrono::Local::now().to_utc();
 
             if let Some(delete_old_future) = delete_old_future {
                 delete_old_future.await?;
@@ -610,7 +636,7 @@ impl<B: Backend> TeleS3<B> {
             let res = S3Response::new(CopyObjectOutput {
                 copy_object_result: Some(CopyObjectResult {
                     e_tag: model.etag.map(ETag::Strong),
-                    last_modified: Some(chrono_to_timestamp(model.last_modified)),
+                    last_modified: Some(chrono_to_timestamp(destination_last_modified)),
                     ..Default::default()
                 }),
                 version_id: response_version_id,
@@ -856,7 +882,7 @@ impl<B: Backend> TeleS3<B> {
             }
         }
         // If we created a delete marker, `deleted_opt` is the marker; no blobs to release.
-        if deleted_opt.is_none() && !is_marker {
+        if deleted_opt.is_none() && !is_marker && self.has_pending_blob_cleanup() {
             self.reconcile_orphan_blobs().await?;
         }
 
@@ -1045,7 +1071,7 @@ impl<B: Backend> TeleS3<B> {
                 )));
             }
         }
-        if saw_missing {
+        if saw_missing && self.has_pending_blob_cleanup() {
             self.reconcile_orphan_blobs().await?;
         }
 
@@ -1491,11 +1517,51 @@ mod tests {
 
     use crate::backend::{BackendError, Memory};
     use crate::s3::TeleS3;
-    use crate::storage::{Fault, MetadataStore, PublishIntentRow};
+    use crate::storage::{Fault, MetadataStore, ObjectRow, PublishIntentRow};
 
     async fn test_service() -> TeleS3<Memory<1, 1>> {
         let store = MetadataStore::in_memory().expect("store");
         TeleS3::init(Memory::default(), store).await.expect("init")
+    }
+
+    async fn spacious_service() -> TeleS3<Memory<8, 8>> {
+        let store = MetadataStore::in_memory().expect("store");
+        TeleS3::init(Memory::default(), store).await.expect("init")
+    }
+
+    async fn object_blob_id<B: Backend>(svc: &TeleS3<B>, key: &str) -> String {
+        let row = svc.repo.get_object("b", key).await.expect("object row");
+        let metadata: Metadata = serde_json::from_value(row.content).expect("metadata");
+
+        metadata.item[0].id.clone()
+    }
+
+    async fn seed_object_blob<B: Backend>(
+        svc: &TeleS3<B>,
+        key: &str,
+        version_id: &str,
+        is_latest: bool,
+        blob_id: &str,
+    ) {
+        svc.repo
+            .register_new_blob(blob_id.into(), 1)
+            .await
+            .expect("register blob");
+        svc.repo.redb_store().seed_object(&ObjectRow {
+            bucket_id: "b".into(),
+            id: key.into(),
+            version_id: version_id.into(),
+            is_latest,
+            is_delete_marker: false,
+            size: 1,
+            last_modified: chrono::Local::now().to_utc(),
+            content_type: None,
+            etag: Some("etag".into()),
+            user_metadata: serde_json::json!({}),
+            tags: serde_json::json!([]),
+            checksums: serde_json::json!({}),
+            content: serde_json::json!({"item": [{"id": blob_id, "offset": 0, "size": 1}]}),
+        });
     }
 
     /// A backend whose writes can fail on demand. The test observes what the publish intent survives.
@@ -3209,6 +3275,242 @@ mod tests {
             context.to_string().contains("injected storage failure"),
             "the cleanup error must stay in the source chain: {context}"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn suspended_put_overwrite_releases_non_latest_null_blob() {
+        let svc = spacious_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .put_bucket_versioning("b", Some("Suspended".into()))
+            .await
+            .expect("suspend versioning");
+        seed_object_blob(&svc, "k", "null", false, "old-null").await;
+        seed_object_blob(&svc, "k", "v1", true, "numbered").await;
+
+        svc.put_object_inner(put_body_req("b", "k", Some(4), b"next".to_vec()))
+            .await
+            .expect("put replacement");
+        let new_blob = object_blob_id(&svc, "k").await;
+
+        assert_eq!(
+            svc.repo
+                .blob_ref_count("numbered")
+                .await
+                .expect("numbered refs"),
+            1,
+            "the numbered version must keep its blob"
+        );
+        assert_eq!(
+            svc.repo
+                .blob_ref_count("old-null")
+                .await
+                .expect("old null refs"),
+            0,
+            "the replaced null row must release its blob"
+        );
+        assert_eq!(
+            svc.repo.blob_ref_count(&new_blob).await.expect("new refs"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn suspended_copy_overwrite_releases_non_latest_null_blob() {
+        let svc = spacious_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.repo
+            .put_bucket_versioning("b", Some("Suspended".into()))
+            .await
+            .expect("suspend versioning");
+        svc.put_object_inner(put_body_req("b", "src", Some(3), b"src".to_vec()))
+            .await
+            .expect("put source");
+        let source_blob = object_blob_id(&svc, "src").await;
+        seed_object_blob(&svc, "dst", "null", false, "old-dest-null").await;
+        seed_object_blob(&svc, "dst", "v1", true, "dest-numbered").await;
+
+        svc.copy_object_inner(copy_req("b", "dst", "src"))
+            .await
+            .expect("copy over destination");
+
+        assert_eq!(
+            svc.repo
+                .blob_ref_count("old-dest-null")
+                .await
+                .expect("old dest null refs"),
+            0,
+            "the replaced null destination must release its blob"
+        );
+        assert_eq!(
+            svc.repo
+                .blob_ref_count("dest-numbered")
+                .await
+                .expect("dest numbered refs"),
+            1,
+            "the numbered destination version must keep its blob"
+        );
+        assert_eq!(
+            svc.repo
+                .blob_ref_count(&source_blob)
+                .await
+                .expect("source refs"),
+            2,
+            "source and destination share the source blob"
+        );
+        let dst = svc
+            .repo
+            .get_object_version("b", "dst", "null")
+            .await
+            .expect("new null row");
+        assert!(dst.is_latest);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn overwrite_release_matches_unversioned_and_enabled_mode() {
+        let unversioned = spacious_service().await;
+        unversioned
+            .repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        unversioned
+            .put_object_inner(put_body_req("b", "k", Some(3), b"one".to_vec()))
+            .await
+            .expect("put first");
+        let old_unversioned = object_blob_id(&unversioned, "k").await;
+        unversioned
+            .put_object_inner(put_body_req("b", "k", Some(3), b"two".to_vec()))
+            .await
+            .expect("put second");
+        let new_unversioned = object_blob_id(&unversioned, "k").await;
+
+        assert_eq!(
+            unversioned
+                .repo
+                .blob_ref_count(&old_unversioned)
+                .await
+                .expect("old unversioned refs"),
+            0
+        );
+        assert_eq!(
+            unversioned
+                .repo
+                .blob_ref_count(&new_unversioned)
+                .await
+                .expect("new unversioned refs"),
+            1
+        );
+
+        let enabled = spacious_service().await;
+        enabled
+            .repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        enabled
+            .repo
+            .put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        enabled
+            .put_object_inner(put_body_req("b", "k", Some(3), b"one".to_vec()))
+            .await
+            .expect("put first");
+        let old_enabled = object_blob_id(&enabled, "k").await;
+        enabled
+            .put_object_inner(put_body_req("b", "k", Some(3), b"two".to_vec()))
+            .await
+            .expect("put second");
+        let new_enabled = object_blob_id(&enabled, "k").await;
+
+        assert_eq!(
+            enabled
+                .repo
+                .blob_ref_count(&old_enabled)
+                .await
+                .expect("old enabled refs"),
+            1
+        );
+        assert_eq!(
+            enabled
+                .repo
+                .blob_ref_count(&new_enabled)
+                .await
+                .expect("new enabled refs"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn copy_rejects_a_delete_marker_source_version() {
+        let svc = test_service().await;
+        let marker_version = versioned_bucket_with_marker(&svc).await;
+        let mut req = copy_req("b", "dst", "k");
+        req.input.copy_source = CopySource::Bucket {
+            bucket: "b".into(),
+            key: "k".into(),
+            version_id: Some(marker_version.into()),
+        };
+
+        let err = svc
+            .copy_object_inner(req)
+            .await
+            .expect_err("a delete marker has no bytes to copy");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchKey);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn copy_replace_preserves_checksums_and_reports_destination_time() {
+        let svc = test_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        let old_time = chrono::Local::now().to_utc() - chrono::Duration::hours(1);
+        svc.repo.redb_store().seed_object(&ObjectRow {
+            bucket_id: "b".into(),
+            id: "src".into(),
+            version_id: "null".into(),
+            is_latest: true,
+            is_delete_marker: false,
+            size: 0,
+            last_modified: old_time,
+            content_type: None,
+            etag: Some("etag-src".into()),
+            user_metadata: serde_json::json!({}),
+            tags: serde_json::json!([]),
+            checksums: serde_json::json!({"sha256": "keep"}),
+            content: serde_json::json!({"item": []}),
+        });
+        let mut req = copy_req("b", "dst", "src");
+        req.input.metadata_directive = Some("REPLACE".to_string().into());
+
+        let res = svc
+            .copy_object_inner(req)
+            .await
+            .expect("copy with replaced metadata");
+        let dst = svc.repo.get_object("b", "dst").await.expect("destination");
+        assert_eq!(dst.checksums, serde_json::json!({"sha256": "keep"}));
+
+        let last_modified = res
+            .output
+            .copy_object_result
+            .expect("copy result")
+            .last_modified
+            .expect("last modified");
+        assert_ne!(last_modified, chrono_to_timestamp(old_time));
     }
 
     #[test]

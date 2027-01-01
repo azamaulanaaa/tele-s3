@@ -385,20 +385,23 @@ impl<B: Backend> TeleS3<B> {
         // A multipart upload usually completes onto a key that does not exist
         // yet, so absence is a silent no-op; a failed read must not be.
         let previous_object = self
-            .replaced_object(&req.input.bucket, &req.input.key)
+            .overwritten_object(
+                &req.input.bucket,
+                &req.input.key,
+                versioning_status.as_deref(),
+            )
             .await?;
 
         // References this completion retires: the parts left out of the
-        // object and, for an unversioned bucket, the object it replaces.
-        // They are released in the same transaction as the object write.
-        let mut release_ids: Vec<String> = if is_versioned {
-            Vec::new()
-        } else if let Some(previous_object) = previous_object {
-            let metadata: Metadata =
-                serde_json::from_value(previous_object.content).map_err(S3Error::internal_error)?;
-            metadata.item.into_iter().map(|v| v.id).collect()
-        } else {
-            Vec::new()
+        // object and, for a replaced row, the object it replaces. They are
+        // released in the same transaction as the object write.
+        let mut release_ids: Vec<String> = match previous_object {
+            Some(previous_object) => {
+                let metadata: Metadata = serde_json::from_value(previous_object.content)
+                    .map_err(S3Error::internal_error)?;
+                metadata.item.into_iter().map(|v| v.id).collect()
+            }
+            None => Vec::new(),
         };
         release_ids.extend(content.into_values().flat_map(|multipart_upload_part| {
             multipart_upload_part

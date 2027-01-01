@@ -496,17 +496,17 @@ impl Repository {
     ///
     /// A row qualifies when no object version and no in-progress multipart
     /// upload references it. A released row can retry at any age. This method
-    /// does not delete rows. It returns an empty list when the candidate count
+    /// does not delete rows. It returns `None` when the candidate count
     /// exceeds the cap.
     #[instrument(skip(self), level = "debug", err)]
     pub(crate) async fn orphan_blob_ids(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
-    ) -> S3Result<Vec<String>> {
+    ) -> S3Result<Option<Vec<String>>> {
         let candidates = self.orphan_blob_candidates(older_than).await?;
 
         let Some(candidates) = candidates else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
 
         // Ids of candidates that some holder still points at. Only these and
@@ -524,7 +524,7 @@ impl Repository {
             .collect();
         orphans.sort_unstable();
 
-        Ok(orphans)
+        Ok(Some(orphans))
     }
 
     /// Delete orphan rows with zero references or an age past `older_than`.

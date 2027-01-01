@@ -519,7 +519,7 @@ impl Repository {
     ///
     /// A row qualifies when no object version and no in-progress multipart
     /// upload references it. A released row can retry at any age. This method
-    /// does not delete rows. It returns an empty list when the candidate count
+    /// does not delete rows. It returns `None` when the candidate count
     /// exceeds the cap.
     ///
     /// The scan is bounded:
@@ -528,11 +528,14 @@ impl Repository {
     ///  * Holders are streamed in the same page size in key order. Only one
     ///    page of `content` JSON is in memory at a time.
     #[instrument(skip(self), level = "debug", err)]
-    pub(crate) async fn orphan_blob_ids(&self, older_than: DateTime<Utc>) -> S3Result<Vec<String>> {
+    pub(crate) async fn orphan_blob_ids(
+        &self,
+        older_than: DateTime<Utc>,
+    ) -> S3Result<Option<Vec<String>>> {
         let candidates = self.orphan_blob_candidates(older_than).await?;
 
         let Some(candidates) = candidates else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
 
         let mut referenced: HashSet<&str> = HashSet::new();
@@ -548,7 +551,7 @@ impl Repository {
             .collect();
         orphans.sort_unstable();
 
-        Ok(orphans)
+        Ok(Some(orphans))
     }
 
     /// Delete orphan blob rows with zero references or an age past `older_than`.
@@ -864,10 +867,13 @@ mod tests {
     }
 
     async fn reconcile_rows(repo: &Repository, older_than: DateTime<Utc>) -> usize {
-        let ids = repo
+        let Some(ids) = repo
             .orphan_blob_ids(older_than)
             .await
-            .expect("orphan blob ids");
+            .expect("orphan blob ids")
+        else {
+            return 0;
+        };
         repo.delete_orphan_blob_rows(&ids, older_than)
             .await
             .expect("delete orphan blob rows");
@@ -984,7 +990,8 @@ mod tests {
         let ids = repo
             .orphan_blob_ids(older_than)
             .await
-            .expect("orphan blob ids");
+            .expect("orphan blob ids")
+            .expect("not skipped");
 
         assert_eq!(ids, ["released"]);
     }

@@ -867,7 +867,8 @@ async fn orphan_blob_reconciliation_matches_across_backends() {
         let ids = repo
             .orphan_blob_ids(older_than)
             .await
-            .expect("orphan blob ids");
+            .expect("orphan blob ids")
+            .expect("not skipped");
         assert_eq!(ids, ["orphan"], "{name}");
         repo.delete_orphan_blob_rows(&ids, older_than)
             .await
@@ -886,7 +887,8 @@ async fn orphan_blob_reconciliation_matches_across_backends() {
         let ids = repo
             .orphan_blob_ids(Utc::now() - Duration::hours(1))
             .await
-            .expect("young rows are spared");
+            .expect("young rows are spared")
+            .expect("not skipped");
         assert_eq!(ids, ["young-released"], "{name}");
     }
 }
