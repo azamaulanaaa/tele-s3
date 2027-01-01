@@ -23,7 +23,10 @@ use super::helpers::{
     ExpectedChecksums, StreamingBlobExt, build_put_condition, check_copy_source_conditions,
     chrono_to_timestamp, metadata_to_json, tagging_header_to_json, verify_checksums,
 };
-use super::objects::{checked_content_length, read_outcome_to_reader, response_size};
+use super::objects::{
+    checked_content_length, checked_max_uploads, query_i32, read_outcome_to_reader, response_size,
+    validate_encoding_type, validated_query,
+};
 use super::repo::{MultipartCompletion, MultipartUploadStateUpdate, ObjectWrite, Repository};
 use super::types::{Metadata, MetadataItem, MultipartUploadPart};
 use crate::backend::{
@@ -37,6 +40,22 @@ const MIN_MULTIPART_PART_SIZE: u64 = 5 * 1024 * 1024;
 
 /// The largest part number S3 accepts.
 const MAX_PART_NUMBER: i32 = 10_000;
+
+/// Validate a ListParts marker value.
+fn validate_part_marker(marker: i32) -> S3Result<()> {
+    if !(0..=MAX_PART_NUMBER).contains(&marker) {
+        return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+    }
+    Ok(())
+}
+
+/// Reject an empty upload id from the parsed input or raw query.
+fn validate_upload_id(input: &str, query: Option<&String>) -> S3Result<()> {
+    if input.is_empty() || query.is_some_and(String::is_empty) {
+        return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+    }
+    Ok(())
+}
 
 /// Validate an upload part size before it reaches the backend.
 fn validate_part_size(size: u64) -> S3Result<()> {
@@ -311,6 +330,7 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<CreateMultipartUploadInput>,
     ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
+        validated_query(&req.uri, &["uploads"])?;
         validate_checksum_algorithm(
             req.input
                 .checksum_algorithm
@@ -372,6 +392,11 @@ impl<B: Backend> TeleS3<B> {
         &self,
         mut req: S3Request<UploadPartInput>,
     ) -> S3Result<S3Response<UploadPartOutput>> {
+        let query = validated_query(&req.uri, &["uploadId", "partNumber"])?;
+        validate_upload_id(&req.input.upload_id, query.get("uploadId"))?;
+        if let Some(raw_part_number) = query_i32(&query, "partNumber")? {
+            validate_part_number(raw_part_number)?;
+        }
         validate_part_number(req.input.part_number)?;
         let model = self
             .repo
@@ -590,6 +615,8 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<CompleteMultipartUploadInput>,
     ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
+        let query = validated_query(&req.uri, &["uploadId"])?;
+        validate_upload_id(&req.input.upload_id, query.get("uploadId"))?;
         let condition = build_put_condition(
             req.input.if_match.as_ref(),
             req.input.if_none_match.as_ref(),
@@ -809,6 +836,8 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<AbortMultipartUploadInput>,
     ) -> S3Result<S3Response<AbortMultipartUploadOutput>> {
+        let query = validated_query(&req.uri, &["uploadId"])?;
+        validate_upload_id(&req.input.upload_id, query.get("uploadId"))?;
         // The state row and its references change together. If the release
         // fails, the state stays, so the upload can be aborted again instead
         // of leaving ownerless references behind.
@@ -851,6 +880,17 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<ListPartsInput>,
     ) -> S3Result<S3Response<ListPartsOutput>> {
+        let query = validated_query(&req.uri, &["uploadId", "max-parts", "part-number-marker"])?;
+        validate_upload_id(&req.input.upload_id, query.get("uploadId"))?;
+        if let Some(raw_max_parts) = query_i32(&query, "max-parts")? {
+            checked_max_parts(Some(raw_max_parts))?;
+        }
+        if let Some(raw_marker) = query_i32(&query, "part-number-marker")? {
+            validate_part_marker(raw_marker)?;
+        }
+        if let Some(marker) = req.input.part_number_marker {
+            validate_part_marker(marker)?;
+        }
         let model = self
             .repo
             .get_multipart_upload_state(&req.input.bucket, &req.input.key, &req.input.upload_id)
@@ -922,6 +962,26 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<ListMultipartUploadsInput>,
     ) -> S3Result<S3Response<ListMultipartUploadsOutput>> {
+        let query = validated_query(
+            &req.uri,
+            &[
+                "uploads",
+                "prefix",
+                "delimiter",
+                "key-marker",
+                "upload-id-marker",
+                "max-uploads",
+                "encoding-type",
+            ],
+        )?;
+        validate_encoding_type(
+            req.input.encoding_type.as_ref().map(|value| value.as_str()),
+            query.get("encoding-type").map(String::as_str),
+        )?;
+        if let Some(raw_max_uploads) = query_i32(&query, "max-uploads")? {
+            checked_max_uploads(Some(raw_max_uploads))?;
+        }
+        let max_uploads = checked_max_uploads(req.input.max_uploads)?;
         self.repo.get_bucket(&req.input.bucket).await?;
 
         let (models, is_truncated) = self
@@ -931,7 +991,7 @@ impl<B: Backend> TeleS3<B> {
                 req.input.prefix.as_deref(),
                 req.input.key_marker.as_deref(),
                 req.input.upload_id_marker.as_deref(),
-                req.input.max_uploads,
+                Some(max_uploads),
             )
             .await?;
 
@@ -962,7 +1022,7 @@ impl<B: Backend> TeleS3<B> {
             upload_id_marker: req.input.upload_id_marker,
             next_key_marker,
             next_upload_id_marker,
-            max_uploads: req.input.max_uploads,
+            max_uploads: Some(max_uploads),
             is_truncated: Some(is_truncated),
             prefix: req.input.prefix,
             ..Default::default()
@@ -976,6 +1036,11 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<UploadPartCopyInput>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        let query = validated_query(&req.uri, &["uploadId", "partNumber"])?;
+        validate_upload_id(&req.input.upload_id, query.get("uploadId"))?;
+        if let Some(raw_part_number) = query_i32(&query, "partNumber")? {
+            validate_part_number(raw_part_number)?;
+        }
         validate_part_number(req.input.part_number)?;
         let upload = self
             .repo
@@ -2369,6 +2434,91 @@ mod tests {
             .await
             .expect("upload state stays");
         assert_eq!(state.content, serde_json::json!({}));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn multipart_query_parameters_are_validated() {
+        let (svc, upload_id) = test_service_with_upload().await;
+
+        for uri in [
+            "/b/k?uploadId=u1&unknown=1",
+            "/b/k?uploadId=u1&uploadId=u2",
+            "/b/k?uploadId=u1&max-parts=abc",
+            "/b/k?uploadId=u1&part-number-marker=-1",
+            "/b/k?uploadId=u1&part-number-marker=10001",
+            "/b/k?uploadId=",
+            "/b/k?uploadId=%",
+            "/b/k?uploadId=u1&uploadId=u%31",
+        ] {
+            let mut req = list_parts_req(&upload_id, None);
+            req.uri = uri.parse().expect("uri");
+            let err = svc
+                .list_parts_inner(req)
+                .await
+                .expect_err("invalid ListParts query must fail");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument, "{uri}");
+        }
+        let mut valid_parts = list_parts_req(&upload_id, Some(0));
+        valid_parts.uri = "/b/k?uploadId=u%31&part-number-marker=10000&max-parts=0"
+            .parse()
+            .expect("uri");
+        svc.list_parts_inner(valid_parts)
+            .await
+            .expect("valid ListParts query succeeds");
+
+        for uri in [
+            "/b/k?partNumber=1&uploadId=u1&unknown=1",
+            "/b/k?partNumber=1&uploadId=u1&partNumber=2",
+            "/b/k?partNumber=abc&uploadId=u1",
+            "/b/k?partNumber=0&uploadId=u1",
+            "/b/k?partNumber=1&uploadId=",
+        ] {
+            let mut req = upload_part_req(&upload_id, Some(1));
+            req.uri = uri.parse().expect("uri");
+            let err = svc
+                .upload_part_inner(req)
+                .await
+                .expect_err("invalid UploadPart query must fail");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument, "{uri}");
+        }
+
+        for uri in ["/b/k?uploadId=u1&unknown=1", "/b/k?uploadId=u1&uploadId=u2"] {
+            let mut req = complete_upload_req(&upload_id);
+            req.uri = uri.parse().expect("uri");
+            let err = svc
+                .complete_multipart_upload_inner(req)
+                .await
+                .expect_err("invalid Complete query must fail");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument, "{uri}");
+        }
+        let mut empty_complete = complete_upload_req(&upload_id);
+        empty_complete.input.upload_id.clear();
+        let err = svc
+            .complete_multipart_upload_inner(empty_complete)
+            .await
+            .expect_err("empty upload id must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+
+        for uri in [
+            "/b?uploads&unknown=1",
+            "/b?uploads&max-uploads=abc",
+            "/b?uploads&max-uploads=-1",
+            "/b?uploads&encoding-type=xml",
+        ] {
+            let mut req = list_uploads_req(None, None, None);
+            req.uri = uri.parse().expect("uri");
+            let err = svc
+                .list_multipart_uploads_inner(req)
+                .await
+                .expect_err("invalid ListMultipartUploads query must fail");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument, "{uri}");
+        }
+        let res = svc
+            .list_multipart_uploads_inner(list_uploads_req(None, None, None))
+            .await
+            .expect("default list uploads");
+        assert_eq!(res.output.max_uploads, Some(1000));
     }
 
     #[tokio::test]

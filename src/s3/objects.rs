@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -24,8 +24,8 @@ use super::TeleS3;
 use super::helpers::{
     ExpectedChecksums, StreamingBlobExt, build_put_condition, canned_owner, check_conditional_get,
     check_copy_source_conditions, chrono_to_timestamp, delete_marker_error, full_control_grant,
-    json_to_metadata, json_to_tag_set, metadata_to_json, tagging_header_to_json, tags_to_json,
-    verify_checksums,
+    json_to_metadata, json_to_tag_set, metadata_to_json, percent_decode_strict,
+    tagging_header_to_json, tags_to_json, verify_checksums,
 };
 use super::repo::{ObjectWrite, Repository};
 use super::types::{Metadata, MetadataItem};
@@ -47,6 +47,58 @@ pub(super) fn read_outcome_to_reader(outcome: ReadOutcome) -> S3Result<BoxedAsyn
 
 /// The S3 API applies this upper bound to `max-keys`. The code silently clamps larger client values. It does not reject them.
 pub(super) const MAX_KEYS_CEILING: i32 = 1000;
+
+/// Validate query parameter names and duplicates.
+///
+/// Authentication parameters and the SDK operation tag are allowed for every
+/// operation. All other keys must appear in `allowed`.
+pub(super) fn validated_query(
+    uri: &http::Uri,
+    allowed: &[&str],
+) -> S3Result<BTreeMap<String, String>> {
+    let Some(raw_query) = uri.query() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut values = BTreeMap::new();
+    for pair in raw_query.split('&').filter(|pair| !pair.is_empty()) {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_strict(raw_key)?;
+        let value = percent_decode_strict(raw_value)?;
+        if values.contains_key(&key) {
+            return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+        }
+        let permitted = allowed.contains(&key.as_str())
+            || key.eq_ignore_ascii_case("x-id")
+            || key.to_ascii_lowercase().starts_with("x-amz-")
+            || matches!(key.as_str(), "AWSAccessKeyId" | "Signature" | "Expires");
+        if !permitted {
+            return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+        }
+        values.insert(key, value);
+    }
+    Ok(values)
+}
+
+/// Parse a query value as an `i32` when present.
+pub(super) fn query_i32(values: &BTreeMap<String, String>, name: &str) -> S3Result<Option<i32>> {
+    values
+        .get(name)
+        .map(|raw| {
+            raw.parse::<i32>()
+                .map_err(|_| S3Error::new(S3ErrorCode::InvalidArgument))
+        })
+        .transpose()
+}
+
+/// Validate an `encoding-type` value from the parsed input and raw query.
+pub(super) fn validate_encoding_type(input: Option<&str>, query: Option<&str>) -> S3Result<()> {
+    for value in [input, query].into_iter().flatten() {
+        if value != s3s::dto::EncodingType::URL {
+            return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+        }
+    }
+    Ok(())
+}
 
 /// Validate a client-supplied paging size and apply the S3 ceiling.
 ///
@@ -1116,6 +1168,17 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<ListObjectsInput>,
     ) -> S3Result<S3Response<ListObjectsOutput>> {
+        let query = validated_query(
+            &req.uri,
+            &["prefix", "delimiter", "marker", "max-keys", "encoding-type"],
+        )?;
+        validate_encoding_type(
+            req.input.encoding_type.as_ref().map(|value| value.as_str()),
+            query.get("encoding-type").map(String::as_str),
+        )?;
+        if let Some(raw_max_keys) = query_i32(&query, "max-keys")? {
+            checked_max_keys(Some(raw_max_keys))?;
+        }
         self.repo.get_bucket(&req.input.bucket).await?;
         let max_keys = checked_max_keys(req.input.max_keys)?;
         let limit =
@@ -1170,6 +1233,29 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<ListObjectsV2Input>,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
+        let query = validated_query(
+            &req.uri,
+            &[
+                "list-type",
+                "continuation-token",
+                "start-after",
+                "fetch-owner",
+                "prefix",
+                "delimiter",
+                "max-keys",
+                "encoding-type",
+            ],
+        )?;
+        if query.get("list-type").is_some_and(|value| value != "2") {
+            return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+        }
+        validate_encoding_type(
+            req.input.encoding_type.as_ref().map(|value| value.as_str()),
+            query.get("encoding-type").map(String::as_str),
+        )?;
+        if let Some(raw_max_keys) = query_i32(&query, "max-keys")? {
+            checked_max_keys(Some(raw_max_keys))?;
+        }
         self.repo.get_bucket(&req.input.bucket).await?;
         let max_keys = checked_max_keys(req.input.max_keys)?;
         let limit =
@@ -1230,6 +1316,25 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<ListObjectVersionsInput>,
     ) -> S3Result<S3Response<ListObjectVersionsOutput>> {
+        let query = validated_query(
+            &req.uri,
+            &[
+                "versions",
+                "prefix",
+                "delimiter",
+                "key-marker",
+                "version-id-marker",
+                "max-keys",
+                "encoding-type",
+            ],
+        )?;
+        validate_encoding_type(
+            req.input.encoding_type.as_ref().map(|value| value.as_str()),
+            query.get("encoding-type").map(String::as_str),
+        )?;
+        if let Some(raw_max_keys) = query_i32(&query, "max-keys")? {
+            checked_max_keys(Some(raw_max_keys))?;
+        }
         self.repo.get_bucket(&req.input.bucket).await?;
         let max_keys = checked_max_keys(req.input.max_keys)?;
         let limit =
@@ -3425,6 +3530,80 @@ mod tests {
             .await
             .expect("oversized max-keys must be clamped, not rejected");
         assert_eq!(res.output.max_keys, Some(1000));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn listing_query_parameters_are_validated() {
+        let svc = test_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+
+        for (uri, check) in [
+            ("/b?unknown=1", 0usize),
+            ("/b?max-keys=1&max-keys=2", 0),
+            ("/b?max-keys=abc", 0),
+            ("/b?max-keys=-1", 0),
+            ("/b?encoding-type=xml", 0),
+        ] {
+            let mut req = list_req("b", None);
+            req.uri = uri.parse().expect("uri");
+            let err = svc
+                .list_objects_inner(req)
+                .await
+                .expect_err("invalid list query must fail");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument, "{check}: {uri}");
+        }
+
+        let mut v2 = list_v2_req("b", None);
+        v2.uri = "/b?list-type=1".parse().expect("uri");
+        let err = svc
+            .list_objects_v2_inner(v2)
+            .await
+            .expect_err("wrong list-type must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+
+        let mut versions = list_versions_req("b", None);
+        versions.uri = "/b?versions&encoding-type=xml".parse().expect("uri");
+        let err = svc
+            .list_object_versions_inner(versions)
+            .await
+            .expect_err("invalid versions encoding type must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+
+        let mut ok = list_v2_req("b", Some(10));
+        ok.uri = "/b?list-type=2&max-keys=10&encoding-type=u%72l&x-id=ListObjectsV2"
+            .parse()
+            .expect("uri");
+        svc.list_objects_v2_inner(ok)
+            .await
+            .expect("valid list query succeeds");
+
+        let mut encoded_key = list_req("b", None);
+        encoded_key.uri = "/b?encoding%2Dtype=url".parse().expect("uri");
+        svc.list_objects_inner(encoded_key)
+            .await
+            .expect("encoded query key succeeds");
+
+        for uri in [
+            "/b?encoding-type=%",
+            "/b?encoding-type=%4",
+            "/b?encoding-type=%ZZ",
+            "/b?prefix=abc%",
+            "/b?prefix=abc%4",
+            "/b?encoding-type=url&encoding-type=u%72l",
+            "/b?unknown%20key=1",
+        ] {
+            let mut req = list_req("b", None);
+            req.uri = uri.parse().expect("uri");
+            let err = svc
+                .list_objects_inner(req)
+                .await
+                .expect_err("malformed or duplicate decoded query must fail");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument, "{uri}");
+        }
     }
 
     #[tokio::test]

@@ -22,6 +22,6 @@ pub(crate) use conditional_get::{check_conditional_get, check_copy_source_condit
 pub(crate) use metadata::{json_to_metadata, metadata_to_json};
 pub(crate) use preconditions::{build_put_condition, delete_marker_error};
 pub(crate) use streaming_blob::StreamingBlobExt;
-pub(crate) use tagging_header::tagging_header_to_json;
+pub(crate) use tagging_header::{percent_decode_strict, tagging_header_to_json};
 pub(crate) use tags::{json_to_tag_set, tags_to_json};
 pub(crate) use timestamp::chrono_to_timestamp;

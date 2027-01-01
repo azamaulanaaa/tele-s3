@@ -10,7 +10,7 @@ use s3s::{S3Error, S3ErrorCode, S3Result};
 
 use super::tags::validate_tags;
 
-/// Percent-decode a `x-amz-tagging` query-param string (`Key1=Value1&...`).
+/// Percent-decode a form-urlencoded string.
 ///
 /// Decoding works on bytes from start to finish. The code appends escaped
 /// octets to a byte buffer. The code assembles the result as UTF-8 once.
@@ -20,7 +20,7 @@ use super::tags::validate_tags;
 /// Never index-slice `input`. A `%` followed by non-ASCII would panic on
 /// a non-char boundary. An escape that cannot produce valid UTF-8 gives
 /// `InvalidArgument`.
-fn percent_decode(input: &str) -> S3Result<String> {
+pub(crate) fn percent_decode(input: &str) -> S3Result<String> {
     let invalid = || S3Error::new(S3ErrorCode::InvalidArgument);
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -44,6 +44,28 @@ fn percent_decode(input: &str) -> S3Result<String> {
         }
     }
     String::from_utf8(out).map_err(|_| invalid())
+}
+
+/// Percent-decode a query string with strict escape validation.
+///
+/// Every `%` must start two hexadecimal digits. Truncated escapes fail.
+pub(crate) fn percent_decode_strict(input: &str) -> S3Result<String> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    percent_decode(input)
 }
 
 /// Parse the `x-amz-tagging` header (`TaggingHeader`) into the JSON
