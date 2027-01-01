@@ -5,6 +5,7 @@
 cargo-deny = "0"
 cocogitto = "7"
 editorconfig-checker = "4"
+"github:azamaulanaaa/cakwe" = "0.3.0"
 "github:reteps/dockerfmt" = "0"
 "github:zizmorcore/zizmor" = "1"
 gitleaks = "8"
