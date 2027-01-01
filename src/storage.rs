@@ -182,8 +182,20 @@ pub(crate) struct PublishIntentRow {
     pub blob_id: Option<String>,
     /// When the code attempted the write.
     pub created_at: DateTime<Utc>,
+    /// When the reconciler last attempted to settle the intent.
+    #[serde(default)]
+    pub last_attempt_at: Option<DateTime<Utc>>,
     /// When the backend confirmed the publish. `None` means pending.
     pub resolved_at: Option<DateTime<Utc>>,
+}
+
+/// Scheduling time of a publish intent.
+///
+/// A never-attempted intent is scheduled by its creation time. An attempted
+/// intent is scheduled by its last attempt, so failed intents rotate behind
+/// newer work.
+pub(crate) fn publish_intent_scheduled_at(row: &PublishIntentRow) -> DateTime<Utc> {
+    row.last_attempt_at.unwrap_or(row.created_at)
 }
 
 /// Home datacentre row.
@@ -945,7 +957,10 @@ mod test_support {
                     .expect("insert");
                 if row.resolved_at.is_none() {
                     due.insert(
-                        (row.created_at.timestamp_millis(), row.publish_id.as_str()),
+                        (
+                            publish_intent_scheduled_at(row).timestamp_millis(),
+                            row.publish_id.as_str(),
+                        ),
                         &(),
                     )
                     .expect("insert due");
@@ -971,15 +986,21 @@ mod test_support {
                     .value()
                     .to_vec();
                 let mut row: PublishIntentRow = decode(&current).expect("decode intent");
-                let old = row.created_at;
+                let old = publish_intent_scheduled_at(&row);
                 row.created_at = created_at;
                 let bytes = encode(&row).expect("encode intent");
                 table.insert(publish_id, bytes.as_slice()).expect("insert");
                 if row.resolved_at.is_none() {
                     due.remove((old.timestamp_millis(), publish_id))
                         .expect("remove old due");
-                    due.insert((created_at.timestamp_millis(), publish_id), &())
-                        .expect("insert due");
+                    due.insert(
+                        (
+                            publish_intent_scheduled_at(&row).timestamp_millis(),
+                            publish_id,
+                        ),
+                        &(),
+                    )
+                    .expect("insert due");
                 }
             }
             txn.commit().expect("commit");

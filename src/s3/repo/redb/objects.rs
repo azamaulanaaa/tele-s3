@@ -1684,6 +1684,7 @@ mod tests {
                 size: 1,
                 blob_id: None,
                 created_at: now - chrono::Duration::hours(age),
+                last_attempt_at: None,
                 resolved_at: None,
             });
         }

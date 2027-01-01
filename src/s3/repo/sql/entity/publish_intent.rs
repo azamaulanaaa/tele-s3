@@ -70,6 +70,8 @@ pub(crate) struct Model {
     pub blob_id: Option<String>,
     /// When the code attempted the write.
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// When the reconciler last attempted to settle the intent.
+    pub last_attempt_at: Option<chrono::DateTime<chrono::Utc>>,
     /// When the backend confirmed the publish. `None` means pending.
     pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
 }

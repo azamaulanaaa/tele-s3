@@ -75,16 +75,28 @@ const MIN_IO_TIMEOUT: Duration = Duration::from_secs(1);
 ///
 /// # The limitation this buys
 ///
-/// The sweep can only see this many most-recent messages. A message older than
-/// the window is indistinguishable from one that was never published. A publish
-/// that has aged out of the window answers
-/// [`ReclaimOutcome::NothingPublished`]. Its bytes stay in the chat until an
-/// operator deletes them by hand. That is a real leak an unbounded sweep would
-/// close. A bounded one cannot close it. Walking the whole history per intent
-/// is unbounded work at start-up. The reconciler contract forbids that work.
-/// The window is sized for the gap between a write losing its answer and the
-/// next start-up.
+/// The sweep can only see this many most-recent messages. A full window does
+/// not prove absence. The lookup answers
+/// [`ReclaimOutcome::LookupIncomplete`] so the intent stays pending. Walking
+/// the whole history per intent is unbounded work at start-up. The reconciler
+/// contract forbids that work. The window is sized for the gap between a write
+/// losing its answer and the next start-up.
 const PUBLISH_LOOKBACK_MESSAGES: usize = 500;
+
+/// Result of one bounded history lookup for a publish message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishedMessageLookup {
+    Found(i32),
+    Absent,
+    Incomplete,
+}
+
+/// Return true only when the history walk proved absence.
+///
+/// A walk that reached its configured limit may have missed an older message.
+fn lookup_absence_is_confirmed(examined: usize) -> bool {
+    examined < PUBLISH_LOOKBACK_MESSAGES
+}
 
 /// Telegram operations allowed in flight at once, process-wide.
 ///
@@ -1347,14 +1359,18 @@ impl Grammers {
     /// # The window
     ///
     /// Only the newest [`PUBLISH_LOOKBACK_MESSAGES`] messages are examined. A
-    /// publish older than that is reported as not found. See
+    /// publish older than that is reported as an incomplete lookup. See
     /// [`PUBLISH_LOOKBACK_MESSAGES`] for why that is a deliberate limit. It is
     /// not an oversight.
-    async fn find_published_message(&self, publish_id: &str) -> Result<Option<i32>, BackendError> {
+    async fn find_published_message(
+        &self,
+        publish_id: &str,
+    ) -> Result<PublishedMessageLookup, BackendError> {
         let mut messages = self
             .client
             .iter_messages(self.peer)
             .limit(PUBLISH_LOOKBACK_MESSAGES);
+        let mut examined = 0usize;
 
         loop {
             // Not `retry_rpc`: that takes a `FnMut` closure. A future borrowing
@@ -1364,7 +1380,13 @@ impl Grammers {
 
             let message = match self.attempt("iter_messages", messages.next()).await {
                 Ok(Some(message)) => message,
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    return Ok(if lookup_absence_is_confirmed(examined) {
+                        PublishedMessageLookup::Absent
+                    } else {
+                        PublishedMessageLookup::Incomplete
+                    });
+                }
                 Err(AttemptError::Timeout(timeout)) => {
                     warn!(
                         operation = "iter_messages",
@@ -1383,6 +1405,8 @@ impl Grammers {
                 }
             };
 
+            examined += 1;
+
             // Only an attachment can carry a published name. A photo, a
             // sticker, or a text message never can.
             let Some(Media::Document(document)) = message.media() else {
@@ -1390,7 +1414,7 @@ impl Grammers {
             };
 
             if attachment_is_publish(document.name(), publish_id) {
-                return Ok(Some(message.id()));
+                return Ok(PublishedMessageLookup::Found(message.id()));
             }
         }
     }
@@ -1841,10 +1865,12 @@ impl Backend for Grammers {
     /// removed". Both leave the caller's intent pending. Only the second
     /// claims to know a message is still there.
     async fn reclaim_publish(&self, publish_id: String) -> Result<ReclaimOutcome, BackendError> {
-        let message_id = self.find_published_message(&publish_id).await?;
-
-        let Some(message_id) = message_id else {
-            return Ok(ReclaimOutcome::NothingPublished);
+        let message_id = match self.find_published_message(&publish_id).await? {
+            PublishedMessageLookup::Found(message_id) => message_id,
+            PublishedMessageLookup::Absent => return Ok(ReclaimOutcome::NothingPublished),
+            PublishedMessageLookup::Incomplete => {
+                return Ok(ReclaimOutcome::LookupIncomplete);
+            }
         };
 
         match self.delete(message_id.to_string()).await {
@@ -1872,6 +1898,14 @@ impl Backend for Grammers {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, missing_docs)]
     use super::*;
+
+    #[test]
+    fn a_full_lookup_window_is_not_confirmed_absence() {
+        assert!(lookup_absence_is_confirmed(0));
+        assert!(lookup_absence_is_confirmed(PUBLISH_LOOKBACK_MESSAGES - 1));
+        assert!(!lookup_absence_is_confirmed(PUBLISH_LOOKBACK_MESSAGES));
+        assert!(!lookup_absence_is_confirmed(PUBLISH_LOOKBACK_MESSAGES + 1));
+    }
 
     #[test]
     #[allow(clippy::expect_used)]

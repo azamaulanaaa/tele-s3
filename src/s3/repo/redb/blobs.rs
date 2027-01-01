@@ -11,7 +11,7 @@ use tracing::instrument;
 use super::{Repository, StoreResultExt};
 use crate::storage::{
     BLOBS, BlobRow, Fault, MULTIPART, OBJECTS, PUBLISH_INTENT_DUE, PUBLISH_INTENTS,
-    PublishIntentRow, decode, encode,
+    PublishIntentRow, decode, encode, publish_intent_scheduled_at,
 };
 
 /// Reference count that marks a row for backend deletion.
@@ -86,6 +86,7 @@ pub(super) fn resolve_publish_intent_in_txn(
         )));
     }
 
+    let old_schedule = publish_intent_scheduled_at(&row);
     row.blob_id = Some(blob_id);
     row.resolved_at = Some(chrono::Local::now().to_utc());
     let bytes = encode(&row).store()?;
@@ -93,7 +94,7 @@ pub(super) fn resolve_publish_intent_in_txn(
     drop(table);
 
     let mut due = txn.open_table(PUBLISH_INTENT_DUE).store()?;
-    due.remove((row.created_at.timestamp_millis(), publish_id))
+    due.remove((old_schedule.timestamp_millis(), publish_id))
         .store()?;
 
     Ok(())
@@ -163,6 +164,7 @@ impl Repository {
                         size: Repository::checked_size(size)?,
                         blob_id: None,
                         created_at: chrono::Local::now().to_utc(),
+                        last_attempt_at: None,
                         resolved_at: None,
                     };
                     let bytes = encode(&row).store()?;
@@ -172,7 +174,10 @@ impl Repository {
 
                     let mut due = txn.open_table(PUBLISH_INTENT_DUE).store()?;
                     due.insert(
-                        (row.created_at.timestamp_millis(), publish_id.as_str()),
+                        (
+                            publish_intent_scheduled_at(&row).timestamp_millis(),
+                            publish_id.as_str(),
+                        ),
                         &(),
                     )
                     .store()?;
@@ -226,15 +231,12 @@ impl Repository {
 
                 for entry in due.range((i64::MIN, "")..).store()? {
                     let (key, _) = entry.store()?;
-                    let (created_at, publish_id) = key.value();
-                    if created_at >= older_than.timestamp_millis() {
-                        break;
-                    }
+                    let (_scheduled_at, publish_id) = key.value();
                     let Some(value) = intents.get(publish_id).store()? else {
                         continue;
                     };
                     let row: PublishIntentRow = decode(value.value()).store()?;
-                    if row.resolved_at.is_none() {
+                    if row.resolved_at.is_none() && row.created_at < older_than {
                         rows.push(row);
                     }
                     if rows.len() as u64 == limit {
@@ -243,6 +245,51 @@ impl Repository {
                 }
 
                 Ok(rows)
+            })
+            .await
+    }
+
+    /// Record a reconciliation attempt for the listed pending intents.
+    pub(crate) async fn mark_publish_intents_attempted(
+        &self,
+        publish_ids: &[String],
+        attempted_at: DateTime<Utc>,
+    ) -> S3Result<()> {
+        if publish_ids.is_empty() {
+            return Ok(());
+        }
+
+        let publish_ids = publish_ids.to_vec();
+        self.store
+            .run(move |db| {
+                let txn = db.begin_write().store()?;
+                {
+                    let mut table = txn.open_table(PUBLISH_INTENTS).store()?;
+                    let mut due = txn.open_table(PUBLISH_INTENT_DUE).store()?;
+                    for publish_id in &publish_ids {
+                        let Some(current) = table.get(publish_id.as_str()).store()? else {
+                            continue;
+                        };
+                        let mut row: PublishIntentRow = decode(current.value()).store()?;
+                        drop(current);
+                        if row.resolved_at.is_some() {
+                            continue;
+                        }
+                        let old_schedule = publish_intent_scheduled_at(&row);
+                        row.last_attempt_at = Some(attempted_at);
+                        let bytes = encode(&row).store()?;
+                        table
+                            .insert(publish_id.as_str(), bytes.as_slice())
+                            .store()?;
+                        due.remove((old_schedule.timestamp_millis(), publish_id.as_str()))
+                            .store()?;
+                        due.insert((attempted_at.timestamp_millis(), publish_id.as_str()), &())
+                            .store()?;
+                    }
+                }
+                txn.commit().store()?;
+
+                Ok(())
             })
             .await
     }
@@ -272,8 +319,9 @@ impl Repository {
                         if row.resolved_at.is_some() {
                             continue;
                         }
+                        let old_schedule = publish_intent_scheduled_at(&row);
                         table.remove(publish_id.as_str()).store()?;
-                        due.remove((row.created_at.timestamp_millis(), publish_id.as_str()))
+                        due.remove((old_schedule.timestamp_millis(), publish_id.as_str()))
                             .store()?;
                     }
                 }

@@ -70,6 +70,9 @@ pub enum ReclaimOutcome {
     /// This is the one arm a caller may not treat as resolved. A later pass
     /// is the only thing that can retry the deletion.
     ReclaimFailed,
+    /// The lookup ended at its bound without proof of absence. An older
+    /// message may still hold the publish. The intent must stay pending.
+    LookupIncomplete,
 }
 
 /// [`Backend`] uses a pinned, task-safe `AsyncRead` as its reader.

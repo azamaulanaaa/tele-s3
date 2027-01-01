@@ -93,6 +93,7 @@ impl Repository {
             size: Set(i64::from(Self::checked_size(size)?)),
             blob_id: Set(None),
             created_at: Set(chrono::Local::now().to_utc()),
+            last_attempt_at: Set(None),
             resolved_at: Set(None),
         };
 
@@ -163,6 +164,11 @@ impl Repository {
         let models = entity::publish_intent::Entity::find()
             .filter(entity::publish_intent::Column::ResolvedAt.is_null())
             .filter(entity::publish_intent::Column::CreatedAt.lt(older_than))
+            .order_by_with_nulls(
+                entity::publish_intent::Column::LastAttemptAt,
+                sea_orm::sea_query::Order::Asc,
+                sea_orm::sea_query::NullOrdering::First,
+            )
             .order_by_asc(entity::publish_intent::Column::CreatedAt)
             .order_by_asc(entity::publish_intent::Column::PublishId)
             .limit(limit)
@@ -171,6 +177,30 @@ impl Repository {
             .map_err(S3Error::internal_error)?;
 
         models.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// Record a reconciliation attempt for the listed pending intents.
+    pub(crate) async fn mark_publish_intents_attempted(
+        &self,
+        publish_ids: &[String],
+        attempted_at: chrono::DateTime<chrono::Utc>,
+    ) -> S3Result<()> {
+        if publish_ids.is_empty() {
+            return Ok(());
+        }
+
+        entity::publish_intent::Entity::update_many()
+            .col_expr(
+                entity::publish_intent::Column::LastAttemptAt,
+                Expr::value(attempted_at),
+            )
+            .filter(entity::publish_intent::Column::ResolvedAt.is_null())
+            .filter(entity::publish_intent::Column::PublishId.is_in(publish_ids.to_vec()))
+            .exec(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
+
+        Ok(())
     }
 
     /// Drop the recorded intents whose publishes are settled.

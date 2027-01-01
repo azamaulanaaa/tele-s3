@@ -91,7 +91,9 @@ fn intent_disposition(outcome: &Result<ReclaimOutcome, BackendError>) -> IntentD
         Ok(ReclaimOutcome::NothingPublished | ReclaimOutcome::Reclaimed) => {
             IntentDisposition::Clear
         }
-        Ok(ReclaimOutcome::ReclaimFailed) | Err(_) => IntentDisposition::KeepPending,
+        Ok(ReclaimOutcome::ReclaimFailed | ReclaimOutcome::LookupIncomplete) | Err(_) => {
+            IntentDisposition::KeepPending
+        }
     }
 }
 
@@ -484,6 +486,7 @@ impl<B: Backend> TeleS3<B> {
             .await?;
 
         let mut cleared: Vec<String> = Vec::new();
+        let mut retried: Vec<String> = Vec::new();
 
         for chunk in candidates.chunks(RECONCILE_BATCH) {
             let futs: Vec<_> = chunk
@@ -493,17 +496,22 @@ impl<B: Backend> TeleS3<B> {
                     let backend = &self.backend;
                     async move {
                         if !publish_intent_is_due(intent.created_at, now) {
-                            return None;
+                            return (None, None);
                         }
                         let outcome = backend.reclaim_publish(intent.publish_id.clone()).await;
                         match intent_disposition(&outcome) {
-                            IntentDisposition::Clear => Some(intent.publish_id.clone()),
+                            IntentDisposition::Clear => (Some(intent.publish_id.clone()), None),
                             IntentDisposition::KeepPending => {
                                 match &outcome {
                                     Ok(ReclaimOutcome::ReclaimFailed) => tracing::warn!(
                                         publish_id = %intent.publish_id,
                                         error.type = "reclaim_publish",
                                         "an unconfirmed publish could not be deleted; its intent stays pending"
+                                    ),
+                                    Ok(ReclaimOutcome::LookupIncomplete) => tracing::warn!(
+                                        publish_id = %intent.publish_id,
+                                        error.type = "reclaim_publish",
+                                        "history lookup incomplete; its intent stays pending"
                                     ),
                                     Err(err) => tracing::warn!(
                                         publish_id = %intent.publish_id,
@@ -518,18 +526,26 @@ impl<B: Backend> TeleS3<B> {
                                         "unrecognised reclaim outcome; its intent stays pending"
                                     ),
                                 }
-                                None
+                                (None, Some(intent.publish_id.clone()))
                             }
                         }
                     }
                 })
                 .collect();
             let results = futures::future::join_all(futs).await;
-            for cleared_id in results.into_iter().flatten() {
-                cleared.push(cleared_id);
+            for (cleared_id, retried_id) in results {
+                if let Some(cleared_id) = cleared_id {
+                    cleared.push(cleared_id);
+                }
+                if let Some(retried_id) = retried_id {
+                    retried.push(retried_id);
+                }
             }
         }
 
+        self.repo
+            .mark_publish_intents_attempted(&retried, now)
+            .await?;
         self.repo.clear_publish_intents(&cleared).await?;
 
         Ok(cleared.len())
@@ -881,6 +897,8 @@ mod tests {
         outcome: std::sync::Mutex<Option<Result<ReclaimOutcome, BackendError>>>,
         /// Publish ids this backend was asked about, in order.
         asked: std::sync::Mutex<Vec<String>>,
+        /// Publish ids with this prefix answer `ReclaimFailed`.
+        stuck_prefix: std::sync::Mutex<Option<String>>,
     }
 
     impl ScriptedReclaim {
@@ -889,7 +907,12 @@ mod tests {
                 inner: Memory::default(),
                 outcome: std::sync::Mutex::new(Some(outcome)),
                 asked: std::sync::Mutex::new(Vec::new()),
+                stuck_prefix: std::sync::Mutex::new(None),
             }
+        }
+
+        fn fail_ids_starting_with(&self, prefix: &str) {
+            *self.stuck_prefix.lock().expect("stuck prefix") = Some(prefix.to_string());
         }
 
         fn asked_about(&self) -> Vec<String> {
@@ -925,7 +948,19 @@ mod tests {
             &self,
             publish_id: String,
         ) -> Result<ReclaimOutcome, BackendError> {
-            self.asked.lock().expect("asked log").push(publish_id);
+            self.asked
+                .lock()
+                .expect("asked log")
+                .push(publish_id.clone());
+            if self
+                .stuck_prefix
+                .lock()
+                .expect("stuck prefix")
+                .as_deref()
+                .is_some_and(|prefix| publish_id.starts_with(prefix))
+            {
+                return Ok(ReclaimOutcome::ReclaimFailed);
+            }
 
             self.outcome
                 .lock()
@@ -1043,6 +1078,7 @@ mod tests {
                 size: 1,
                 blob_id: None,
                 created_at,
+                last_attempt_at: None,
                 resolved_at: None,
             });
     }
@@ -1100,6 +1136,11 @@ mod tests {
             intent_disposition(&Ok(ReclaimOutcome::ReclaimFailed)),
             IntentDisposition::KeepPending,
             "a publish that is still there must be retried, not forgotten"
+        );
+        assert_eq!(
+            intent_disposition(&Ok(ReclaimOutcome::LookupIncomplete)),
+            IntentDisposition::KeepPending,
+            "an incomplete lookup does not prove the publish is absent"
         );
 
         assert_eq!(
@@ -1182,6 +1223,58 @@ mod tests {
 
         assert_eq!(svc.reconcile_publish_intents().await.expect("sweep"), 0);
         assert_eq!(pending_intents(&svc).await, ["unknown"]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn an_incomplete_lookup_keeps_its_intent_pending_and_records_the_attempt() {
+        let svc = scripted(Ok(ReclaimOutcome::LookupIncomplete)).await;
+        record_intent_aged(&svc, "aged-out", chrono::Duration::hours(2)).await;
+
+        assert_eq!(svc.reconcile_publish_intents().await.expect("sweep"), 0);
+        let rows = svc.repo.redb_store().all_publish_intents();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].resolved_at.is_none());
+        assert!(
+            rows[0].last_attempt_at.is_some(),
+            "a retried intent must record its attempt time"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn stuck_old_intents_do_not_starve_newer_ones() {
+        let svc = scripted(Ok(ReclaimOutcome::NothingPublished)).await;
+        svc.backend.fail_ids_starting_with("a-stuck-");
+        for i in 0..PUBLISH_INTENT_SWEEP_BATCH {
+            record_intent_aged(&svc, &format!("a-stuck-{i:04}"), chrono::Duration::hours(3)).await;
+        }
+        record_intent_aged(&svc, "z-new", chrono::Duration::hours(2)).await;
+
+        assert_eq!(svc.reconcile_publish_intents().await.expect("pass one"), 0);
+        assert_eq!(
+            svc.backend.asked_about().len(),
+            PUBLISH_INTENT_SWEEP_BATCH as usize,
+            "the first pass examines one bounded batch of old stuck intents"
+        );
+
+        assert_eq!(svc.reconcile_publish_intents().await.expect("pass two"), 1);
+        let asked = svc.backend.asked_about();
+        assert_eq!(
+            asked.len(),
+            (PUBLISH_INTENT_SWEEP_BATCH * 2) as usize,
+            "each pass examines one bounded batch"
+        );
+        assert!(
+            asked[PUBLISH_INTENT_SWEEP_BATCH as usize..]
+                .iter()
+                .any(|id| id == "z-new"),
+            "the second pass must include the never-attempted intent"
+        );
+        assert_eq!(
+            pending_intents(&svc).await.len(),
+            PUBLISH_INTENT_SWEEP_BATCH as usize
+        );
     }
 
     #[tokio::test]

@@ -518,6 +518,24 @@ impl Repository {
         }
     }
 
+    pub(crate) async fn mark_publish_intents_attempted(
+        &self,
+        publish_ids: &[String],
+        attempted_at: DateTime<Utc>,
+    ) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => {
+                repo.mark_publish_intents_attempted(publish_ids, attempted_at)
+                    .await
+            }
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
+                repo.mark_publish_intents_attempted(publish_ids, attempted_at)
+                    .await
+            }
+        }
+    }
+
     pub(crate) async fn clear_publish_intents(&self, publish_ids: &[String]) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.clear_publish_intents(publish_ids).await,

@@ -165,6 +165,7 @@ impl TryFrom<entity::publish_intent::Model> for crate::storage::PublishIntentRow
             size: stored_size(model.size)?,
             blob_id: model.blob_id,
             created_at: model.created_at,
+            last_attempt_at: model.last_attempt_at,
             resolved_at: model.resolved_at,
         })
     }
