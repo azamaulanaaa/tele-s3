@@ -11,7 +11,7 @@ use super::{
 use crate::s3::objects::MAX_KEYS_CEILING;
 use crate::storage::{
     BUCKETS, BucketRow, Fault, LATEST, OBJECTS, ObjectRow, StoreError, VERSIONS, decode, encode,
-    inverted_timestamp,
+    inverted_timestamp, version_key,
 };
 
 type ObjectKey = (&'static str, &'static str, &'static str);
@@ -70,15 +70,6 @@ where
     };
 
     object_row(objects, bucket, key, &version_id)
-}
-
-fn version_key(row: &ObjectRow) -> (&str, &str, u64, &str) {
-    (
-        &row.bucket_id,
-        &row.id,
-        inverted_timestamp(row.last_modified),
-        &row.version_id,
-    )
 }
 
 fn set_latest(
@@ -1217,6 +1208,59 @@ mod tests {
             versions.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["a/3", "b/1"],
             "continuation markers must resume at the next row, not repeat or skip"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_millisecond_versions_order_by_full_timestamp() {
+        let repo = repo().await;
+        versioned_bucket(&repo).await;
+        seed_row(
+            &repo,
+            "k",
+            "z-new",
+            "2024-01-01T00:00:00.000200Z",
+            true,
+            false,
+        );
+        seed_row(
+            &repo,
+            "k",
+            "a-old",
+            "2024-01-01T00:00:00.000100Z",
+            false,
+            false,
+        );
+
+        let (versions, _) = repo
+            .list_object_versions("b", None, None, None, None, Some(10))
+            .await
+            .expect("list versions");
+        assert_eq!(
+            versions
+                .iter()
+                .map(|row| row.version_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z-new", "a-old"]
+        );
+
+        let (after, _) = repo
+            .list_object_versions(
+                "b",
+                None,
+                None,
+                Some("k".into()),
+                Some("z-new".into()),
+                Some(10),
+            )
+            .await
+            .expect("resume within same millisecond");
+        assert_eq!(
+            after
+                .iter()
+                .map(|row| row.version_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a-old"]
         );
     }
 

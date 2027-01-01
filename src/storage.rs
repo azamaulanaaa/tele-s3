@@ -34,7 +34,7 @@ use sea_orm::{SqliteTransactionMode, TransactionOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Utc};
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bucket rows, keyed by bucket name.
@@ -663,6 +663,16 @@ impl Store {
             txn.open_table(UPDATE_STATE)?;
             txn.open_table(CHANNEL_STATE)?;
         }
+        {
+            let objects = txn.open_table(OBJECTS)?;
+            let mut versions = txn.open_table(VERSIONS)?;
+            versions.retain(|_, _| false)?;
+            for entry in objects.iter()? {
+                let (_, value) = entry?;
+                let row: ObjectRow = decode(value.value())?;
+                versions.insert(version_key(&row), &())?;
+            }
+        }
         txn.commit()?;
 
         Ok(())
@@ -738,10 +748,29 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError>
     Ok(serde_json::from_slice(bytes)?)
 }
 
+/// Key of one row in the version index.
+pub(crate) fn version_key(row: &ObjectRow) -> (&str, &str, u64, &str) {
+    (
+        &row.bucket_id,
+        &row.id,
+        inverted_timestamp(row.last_modified),
+        &row.version_id,
+    )
+}
+
 /// Invert a timestamp so an ascending scan returns newest rows first.
+///
+/// A signed nanosecond count maps into an increasing unsigned value through
+/// the sign-bit bias. Timestamps outside the nanosecond range clamp to the
+/// nearest ordering endpoint: before the range maps to the low endpoint and
+/// after the range maps to the high endpoint. The endpoints stay distinct.
 pub(crate) fn inverted_timestamp(timestamp: DateTime<Utc>) -> u64 {
-    let millis = u64::try_from(timestamp.timestamp_millis()).unwrap_or(0);
-    u64::MAX - millis
+    let encoded = match timestamp.timestamp_nanos_opt() {
+        Some(nanos) => (nanos as u64) ^ (1_u64 << 63),
+        None if timestamp.timestamp() < 0 => 0,
+        None => u64::MAX,
+    };
+    u64::MAX - encoded
 }
 
 #[cfg(test)]
@@ -782,15 +811,7 @@ mod test_support {
                     )
                     .expect("insert object");
                 versions
-                    .insert(
-                        (
-                            row.bucket_id.as_str(),
-                            row.id.as_str(),
-                            inverted_timestamp(row.last_modified),
-                            row.version_id.as_str(),
-                        ),
-                        &(),
-                    )
+                    .insert(version_key(row), &())
                     .expect("insert version");
                 if row.is_latest {
                     latest
@@ -937,6 +958,8 @@ mod test_support {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, missing_docs)]
 
+    use redb::ReadableTable;
+
     use super::*;
 
     #[test]
@@ -982,5 +1005,117 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("postgres"), "{message}");
         assert!(message.contains("feature"), "{message}");
+    }
+
+    fn timestamp(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw)
+            .expect("timestamp")
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn inverted_timestamp_orders_extreme_and_same_millisecond_values() {
+        let ancient = timestamp("1000-01-01T00:00:00Z");
+        let before_epoch = timestamp("1969-12-31T23:59:59.999999Z");
+        let epoch = timestamp("1970-01-01T00:00:00Z");
+        let early = timestamp("2024-01-01T00:00:00.000100Z");
+        let late = timestamp("2024-01-01T00:00:00.000200Z");
+        let far_future = timestamp("9999-12-31T23:59:59Z");
+
+        assert_eq!(inverted_timestamp(ancient), u64::MAX);
+        assert_eq!(inverted_timestamp(far_future), 0);
+        assert_ne!(inverted_timestamp(ancient), inverted_timestamp(far_future));
+        assert!(inverted_timestamp(ancient) > inverted_timestamp(before_epoch));
+        assert!(inverted_timestamp(before_epoch) > inverted_timestamp(epoch));
+        assert!(inverted_timestamp(epoch) > inverted_timestamp(late));
+        assert!(inverted_timestamp(early) > inverted_timestamp(late));
+        assert!(inverted_timestamp(early) > inverted_timestamp(far_future));
+        assert_ne!(inverted_timestamp(early), inverted_timestamp(late));
+    }
+
+    #[test]
+    fn opening_rebuilds_the_version_index_with_full_timestamp_keys() {
+        let path =
+            std::env::temp_dir().join(format!("tele-s3-versions-{}.redb", uuid::Uuid::new_v4()));
+        let row = ObjectRow {
+            bucket_id: "b".into(),
+            id: "k".into(),
+            version_id: "v1".into(),
+            is_latest: true,
+            is_delete_marker: false,
+            size: 1,
+            last_modified: timestamp("2024-01-01T00:00:00.000200Z"),
+            content_type: None,
+            etag: None,
+            user_metadata: serde_json::json!({}),
+            tags: serde_json::json!([]),
+            checksums: serde_json::json!({}),
+            content: serde_json::json!({"item": []}),
+        };
+        {
+            let store = Store::open(&path).expect("create store");
+            let txn = store.write().expect("write");
+            {
+                let mut objects = txn.open_table(OBJECTS).expect("objects");
+                let bytes = encode(&row).expect("encode row");
+                objects
+                    .insert(
+                        (
+                            row.bucket_id.as_str(),
+                            row.id.as_str(),
+                            row.version_id.as_str(),
+                        ),
+                        bytes.as_slice(),
+                    )
+                    .expect("insert row");
+            }
+            {
+                let mut versions = txn.open_table(VERSIONS).expect("versions");
+                let old_millis = u64::try_from(row.last_modified.timestamp_millis()).expect("ms");
+                versions
+                    .insert(
+                        (
+                            row.bucket_id.as_str(),
+                            row.id.as_str(),
+                            u64::MAX - old_millis,
+                            row.version_id.as_str(),
+                        ),
+                        &(),
+                    )
+                    .expect("insert old key");
+            }
+            txn.commit().expect("commit");
+        }
+
+        let store = Store::open(&path).expect("reopen store");
+        {
+            let txn = store.read().expect("read");
+            let versions = txn.open_table(VERSIONS).expect("versions");
+            let keys: Vec<(String, String, u64, String)> = versions
+                .iter()
+                .expect("iterate versions")
+                .map(|entry| {
+                    let (key, _) = entry.expect("entry");
+                    let (bucket, object_id, inverted, version_id) = key.value();
+                    (
+                        bucket.to_string(),
+                        object_id.to_string(),
+                        inverted,
+                        version_id.to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                keys,
+                [(
+                    "b".to_string(),
+                    "k".to_string(),
+                    inverted_timestamp(row.last_modified),
+                    "v1".to_string(),
+                )]
+            );
+        }
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 }

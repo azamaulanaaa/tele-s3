@@ -233,7 +233,7 @@ async fn version_marker_same_timestamp_tiebreak_matches_across_backends() {
         repo.put_bucket_versioning("b", Some("Enabled".into()))
             .await
             .expect("enable versioning");
-        for etag in ["e1", "e2"] {
+        for etag in ["e1", "e2", "e3"] {
             repo.cas_put_object("b".into(), "k".into(), write(etag), PutCondition::None)
                 .await
                 .expect("put version");
@@ -242,7 +242,7 @@ async fn version_marker_same_timestamp_tiebreak_matches_across_backends() {
             .list_object_versions("b", None, None, None, None, Some(10))
             .await
             .expect("list versions");
-        assert_eq!(versions.len(), 2, "{name}");
+        assert_eq!(versions.len(), 3, "{name}");
         let shared_time = Utc::now();
         for row in &versions {
             repo.set_version_last_modified_for_test("b", "k", &row.version_id, shared_time)
@@ -251,40 +251,66 @@ async fn version_marker_same_timestamp_tiebreak_matches_across_backends() {
         }
         let mut ids: Vec<String> = versions.iter().map(|row| row.version_id.clone()).collect();
         ids.sort();
-        let first = ids[0].clone();
-        let second = ids[1].clone();
 
-        let (after, _) = repo
-            .list_object_versions(
-                "b",
-                None,
-                None,
-                Some("k".into()),
-                Some(first.clone()),
-                Some(10),
-            )
+        let (ordered, _) = repo
+            .list_object_versions("b", None, None, None, None, Some(10))
             .await
-            .expect("resume with version marker");
-        assert_eq!(after.len(), 1, "{name}");
+            .expect("list equal-timestamp versions");
         assert_eq!(
-            after[0].version_id, second,
-            "{name}: equal timestamps must compare version ids"
+            ordered
+                .iter()
+                .map(|row| row.version_id.clone())
+                .collect::<Vec<_>>(),
+            ids,
+            "{name}: equal timestamps order by version id"
         );
 
-        let (none, _) = repo
-            .list_object_versions(
-                "b",
-                None,
-                None,
-                Some("k".into()),
-                Some(second.clone()),
-                Some(10),
-            )
+        let mut marker = None;
+        let mut walk = Vec::new();
+        while walk.len() < 4 {
+            let (page, _) = repo
+                .list_object_versions(
+                    "b",
+                    None,
+                    None,
+                    marker.as_ref().map(|_| "k".to_string()),
+                    marker.clone(),
+                    Some(1),
+                )
+                .await
+                .expect("version page");
+            let Some(row) = page.first() else {
+                break;
+            };
+            walk.push(row.version_id.clone());
+            marker = Some(row.version_id.clone());
+        }
+        assert_eq!(
+            walk, ids,
+            "{name}: pagination must yield every version once"
+        );
+
+        let latest = ordered
+            .iter()
+            .find(|row| row.is_latest)
+            .expect("one latest version")
+            .version_id
+            .clone();
+        let expected_next = ids
+            .iter()
+            .find(|id| **id != latest)
+            .expect("a remaining version")
+            .clone();
+        repo.delete_object_versioned("b", "k", Some(latest.as_str()))
             .await
-            .expect("resume past last version");
-        assert!(
-            none.is_empty(),
-            "{name}: no version follows the last sibling"
+            .expect("delete latest version");
+        assert_eq!(
+            repo.get_object("b", "k")
+                .await
+                .expect("promoted object")
+                .version_id,
+            expected_next,
+            "{name}: deletion must promote the next version in list order"
         );
     }
 }

@@ -133,6 +133,8 @@ impl Repository {
             .filter(entity::object::Column::BucketId.eq(bucket))
             .filter(entity::object::Column::Id.eq(key))
             .filter(entity::object::Column::IsLatest.eq(true))
+            .order_by_desc(entity::object::Column::LastModified)
+            .order_by_asc(entity::object::Column::VersionId)
             .one(&self.db)
             .await
             .map_err(S3Error::internal_error)?;
@@ -313,6 +315,8 @@ impl Repository {
             .filter(entity::object::Column::BucketId.eq(bucket))
             .filter(entity::object::Column::Id.eq(key))
             .filter(entity::object::Column::IsLatest.eq(true))
+            .order_by_desc(entity::object::Column::LastModified)
+            .order_by_asc(entity::object::Column::VersionId)
             .one(txn)
             .await
             .map_err(S3Error::internal_error)?;
