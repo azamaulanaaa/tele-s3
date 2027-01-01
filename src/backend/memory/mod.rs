@@ -138,6 +138,27 @@ impl<const N: usize, const M: usize> Memory<N, M> {
         }
         Ok(())
     }
+
+    /// Return the slots of an object to the free list.
+    fn release_slots(&self, slots: &[usize]) -> Result<(), BackendError> {
+        let mut free = self
+            .free_slots
+            .lock()
+            .map_err(|_| BackendError::PoisonedLock {
+                lock: "memory free slots",
+            })?;
+        for slot_idx in slots {
+            let mut guard =
+                self.storage[*slot_idx]
+                    .lock()
+                    .map_err(|_| BackendError::PoisonedLock {
+                        lock: "memory storage slot",
+                    })?;
+            *guard = Some([0; M]);
+            free.push_back(*slot_idx);
+        }
+        Ok(())
+    }
 }
 
 /// Restore reserved slots when a write stops before the table commit.
@@ -380,29 +401,22 @@ impl<const N: usize, const M: usize> Backend for Memory<N, M> {
 
         // Reclaim capacity back to original slots. Readers keep their own
         // immutable copy of the chunks, so copying here is safe.
-        let mut free = self
-            .free_slots
-            .lock()
-            .map_err(|_| BackendError::PoisonedLock {
-                lock: "memory free slots",
-            })?;
-        for slot_idx in &object.slots {
-            let mut guard =
-                self.storage[*slot_idx]
-                    .lock()
-                    .map_err(|_| BackendError::PoisonedLock {
-                        lock: "memory storage slot",
-                    })?;
-            *guard = Some([0; M]);
-            free.push_back(*slot_idx);
-        }
-
-        Ok(())
+        self.release_slots(&object.slots)
     }
 
     async fn reclaim_publish(&self, publish_id: String) -> Result<ReclaimOutcome, BackendError> {
-        let _ = publish_id;
-        Ok(ReclaimOutcome::NothingPublished)
+        let object = {
+            let shard = Self::shard_for(&publish_id);
+            let mut table = self.table[shard].write().await;
+            table.remove(&publish_id)
+        };
+
+        let Some(object) = object else {
+            return Ok(ReclaimOutcome::NothingPublished);
+        };
+
+        self.release_slots(&object.slots)?;
+        Ok(ReclaimOutcome::Reclaimed)
     }
 }
 
@@ -689,16 +703,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reclaim_reports_nothing_published() -> anyhow::Result<()> {
+    async fn reclaim_reports_published_and_absent_outcomes() -> anyhow::Result<()> {
         let backend = Memory::<3, 2>::default();
+        let publish_id = publish_id();
         let published = backend
-            .write(publish_id(), 3, Box::pin(Cursor::new([1, 2, 3])))
+            .write(publish_id.clone(), 3, Box::pin(Cursor::new([1, 2, 3])))
             .await?;
         assert_ne!(published, "");
-        for id in [publish_id(), published] {
-            let outcome = backend.reclaim_publish(id.clone()).await?;
+        assert_eq!(
+            backend.reclaim_publish(published.clone()).await?,
+            ReclaimOutcome::Reclaimed
+        );
+        for id in [publish_id, published] {
+            let outcome = backend.reclaim_publish(id).await?;
             assert_eq!(outcome, ReclaimOutcome::NothingPublished);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reclaim_publish_removes_the_object_and_frees_capacity() -> anyhow::Result<()> {
+        let backend = Memory::<2, 2>::default();
+        let id = publish_id();
+        write_bytes(&backend, id.clone(), vec![1, 2, 3]).await?;
+        assert_eq!(free_slot_count(&backend), 0);
+
+        assert_eq!(
+            backend.reclaim_publish(id.clone()).await?,
+            ReclaimOutcome::Reclaimed
+        );
+        assert!(matches!(
+            backend.read(id.clone(), 0, None).await?,
+            ReadOutcome::Missing
+        ));
+        assert_eq!(free_slot_count(&backend), 2);
+        assert!(all_storage_slots_are_some(&backend));
+        assert_eq!(
+            backend.reclaim_publish(id).await?,
+            ReclaimOutcome::NothingPublished
+        );
         Ok(())
     }
 
