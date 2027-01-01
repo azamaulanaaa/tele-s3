@@ -1349,7 +1349,8 @@ impl Grammers {
     /// step is under the same concurrency bound and the same per-request
     /// deadline as every other outbound request here. `attempt` is what
     /// [`Grammers::retry_rpc`] uses underneath. The flood wait is checked up
-    /// front exactly as it does.
+    /// front exactly as it does. A flood error sleeps and retries the same
+    /// iterator position within the attempt budget.
     ///
     /// The first match wins. A duplicate name would mean two messages hold the
     /// same bytes under one identifier. The S3 layer cannot produce that.
@@ -1375,33 +1376,54 @@ impl Grammers {
         loop {
             // Not `retry_rpc`: that takes a `FnMut` closure. A future borrowing
             // `messages` cannot escape one. The bound is applied through
-            // `attempt` instead. That is the same request path.
-            self.check_flood_wait("iter_messages").await?;
+            // `attempt` instead. Each page gets its own flood-retry budget.
+            let message = {
+                let mut attempt: u32 = 0;
+                loop {
+                    self.check_flood_wait("iter_messages").await?;
+                    attempt += 1;
 
-            let message = match self.attempt("iter_messages", messages.next()).await {
-                Ok(Some(message)) => message,
-                Ok(None) => {
-                    return Ok(if lookup_absence_is_confirmed(examined) {
-                        PublishedMessageLookup::Absent
-                    } else {
-                        PublishedMessageLookup::Incomplete
-                    });
-                }
-                Err(AttemptError::Timeout(timeout)) => {
-                    warn!(
-                        operation = "iter_messages",
-                        timeout_ms = timeout.as_millis() as u64,
-                        error.type = "timeout",
-                        "Telegram history request exceeded its deadline"
-                    );
-                    return Err(AttemptError::Timeout(timeout).into_backend_error());
-                }
-                // A history request that fails is not proof that no message is
-                // there. Answering "nothing published" off a failed lookup would
-                // clear an intent for bytes that may well sit in the chat. It
-                // fails the call instead.
-                Err(AttemptError::Rpc(err)) => {
-                    return Err(AttemptError::Rpc(err).into_backend_error());
+                    match self.attempt("iter_messages", messages.next()).await {
+                        Ok(Some(message)) => break message,
+                        Ok(None) => {
+                            return Ok(if lookup_absence_is_confirmed(examined) {
+                                PublishedMessageLookup::Absent
+                            } else {
+                                PublishedMessageLookup::Incomplete
+                            });
+                        }
+                        Err(AttemptError::Timeout(timeout)) => {
+                            warn!(
+                                operation = "iter_messages",
+                                timeout_ms = timeout.as_millis() as u64,
+                                error.type = "timeout",
+                                "Telegram history request exceeded its deadline"
+                            );
+                            return Err(AttemptError::Timeout(timeout).into_backend_error());
+                        }
+                        Err(AttemptError::Rpc(err)) => {
+                            if !self.catch_flood_error(&err, "iter_messages").await? {
+                                // A failed history read is not proof that no
+                                // message is there. Returning absence would clear
+                                // an intent for bytes that may still exist.
+                                return Err(AttemptError::Rpc(err).into_backend_error());
+                            }
+
+                            match next_attempt(attempt, self.limits.max_attempts) {
+                                Attempt::Retry => continue,
+                                Attempt::Exhausted { attempts } => {
+                                    warn!(
+                                        attempts,
+                                        operation = "iter_messages",
+                                        error.type = "rpc",
+                                        error.message = %err,
+                                        "Telegram history retry budget exhausted"
+                                    );
+                                    return Err(AttemptError::Rpc(err).into_backend_error());
+                                }
+                            }
+                        }
+                    }
                 }
             };
 
