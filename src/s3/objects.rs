@@ -1380,18 +1380,16 @@ impl<B: Backend> TeleS3<B> {
 
     /// Confirm the addressed object exists before answering an ACL request.
     ///
-    /// Both ACL verbs answer from the same canned grant. They differ only in whether they are addressed to a specific version.
+    /// Both ACL verbs answer from the same canned grant. They differ only in
+    /// whether they are addressed to a specific version. Delete markers use the
+    /// same read errors as GetObject and HeadObject.
     async fn ensure_object_exists(
         &self,
         bucket: &str,
         key: &str,
         version_id: Option<&str>,
     ) -> S3Result<()> {
-        self.repo.get_bucket(bucket).await?;
-        match version_id {
-            Some(vid) => self.repo.get_object_version(bucket, key, vid).await?,
-            None => self.repo.get_object(bucket, key).await?,
-        };
+        self.resolve_read_object(bucket, key, version_id).await?;
         Ok(())
     }
 
@@ -1454,16 +1452,13 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<GetObjectTaggingInput>,
     ) -> S3Result<S3Response<GetObjectTaggingOutput>> {
-        self.repo.get_bucket(&req.input.bucket).await?;
-        let model = if let Some(vid) = req.input.version_id.as_deref() {
-            self.repo
-                .get_object_version(&req.input.bucket, &req.input.key, vid)
-                .await?
-        } else {
-            self.repo
-                .get_object(&req.input.bucket, &req.input.key)
-                .await?
-        };
+        let model = self
+            .resolve_read_object(
+                &req.input.bucket,
+                &req.input.key,
+                req.input.version_id.as_deref(),
+            )
+            .await?;
         let version_id = {
             let vs = self.repo.get_bucket_versioning(&req.input.bucket).await?;
             if vs.is_some() {
@@ -1483,8 +1478,9 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<PutObjectTaggingInput>,
     ) -> S3Result<S3Response<PutObjectTaggingOutput>> {
-        self.repo.get_bucket(&req.input.bucket).await?;
         let vid = req.input.version_id.clone();
+        self.resolve_read_object(&req.input.bucket, &req.input.key, vid.as_deref())
+            .await?;
         self.repo
             .set_object_tags_versioned(
                 &req.input.bucket,
@@ -1504,8 +1500,9 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<DeleteObjectTaggingInput>,
     ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
-        self.repo.get_bucket(&req.input.bucket).await?;
         let vid = req.input.version_id.clone();
+        self.resolve_read_object(&req.input.bucket, &req.input.key, vid.as_deref())
+            .await?;
         self.repo
             .set_object_tags_versioned(
                 &req.input.bucket,
@@ -2176,6 +2173,80 @@ mod tests {
             debug.contains(&marker_vid),
             "missing marker version id: {debug}"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn acl_and_tagging_reject_delete_marker_targets() {
+        let svc = test_service().await;
+        let marker_vid = versioned_bucket_with_marker(&svc).await;
+        let marker_before = svc
+            .repo
+            .get_object_version("b", "k", &marker_vid)
+            .await
+            .expect("marker row");
+
+        let mut acl_latest_get = get_acl_req("b", "k");
+        acl_latest_get.input.version_id = None;
+        let mut acl_latest_put = put_acl_req("b", "k");
+        acl_latest_put.input.version_id = None;
+        for err in [
+            svc.get_object_acl_inner(acl_latest_get)
+                .await
+                .expect_err("latest marker get acl"),
+            svc.put_object_acl_inner(acl_latest_put)
+                .await
+                .expect_err("latest marker put acl"),
+            svc.get_object_tagging_inner(get_tagging_req("b", "k", None))
+                .await
+                .expect_err("latest marker get tagging"),
+            svc.put_object_tagging_inner(put_tagging_req("b", "k", None))
+                .await
+                .expect_err("latest marker put tagging"),
+            svc.delete_object_tagging_inner(delete_tagging_req("b", "k", None))
+                .await
+                .expect_err("latest marker delete tagging"),
+        ] {
+            assert_eq!(*err.code(), S3ErrorCode::NoSuchKey);
+            let debug = format!("{err:?}");
+            assert!(debug.contains("x-amz-delete-marker"), "{debug}");
+            assert!(debug.contains(&marker_vid), "{debug}");
+        }
+
+        let mut acl_versioned_get = get_acl_req("b", "k");
+        acl_versioned_get.input.version_id = Some(marker_vid.clone());
+        let mut acl_versioned_put = put_acl_req("b", "k");
+        acl_versioned_put.input.version_id = Some(marker_vid.clone());
+        for err in [
+            svc.get_object_acl_inner(acl_versioned_get)
+                .await
+                .expect_err("versioned marker get acl"),
+            svc.put_object_acl_inner(acl_versioned_put)
+                .await
+                .expect_err("versioned marker put acl"),
+            svc.get_object_tagging_inner(get_tagging_req("b", "k", Some(marker_vid.clone())))
+                .await
+                .expect_err("versioned marker get tagging"),
+            svc.put_object_tagging_inner(put_tagging_req("b", "k", Some(marker_vid.clone())))
+                .await
+                .expect_err("versioned marker put tagging"),
+            svc.delete_object_tagging_inner(delete_tagging_req("b", "k", Some(marker_vid.clone())))
+                .await
+                .expect_err("versioned marker delete tagging"),
+        ] {
+            assert_eq!(*err.code(), S3ErrorCode::MethodNotAllowed);
+            let debug = format!("{err:?}");
+            assert!(debug.contains("x-amz-delete-marker"), "{debug}");
+            assert!(debug.contains(&marker_vid), "{debug}");
+        }
+
+        let marker_after = svc
+            .repo
+            .get_object_version("b", "k", &marker_vid)
+            .await
+            .expect("marker row after rejected tagging");
+        assert!(marker_after.is_delete_marker);
+        assert_eq!(marker_after.tags, marker_before.tags);
     }
 
     #[tokio::test]
