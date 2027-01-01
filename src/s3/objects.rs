@@ -23,8 +23,9 @@ use tracing::instrument;
 use super::TeleS3;
 use super::helpers::{
     ExpectedChecksums, StreamingBlobExt, build_put_condition, canned_owner, check_conditional_get,
-    chrono_to_timestamp, delete_marker_error, full_control_grant, json_to_metadata,
-    json_to_tag_set, metadata_to_json, tagging_header_to_json, tags_to_json, verify_checksums,
+    check_copy_source_conditions, chrono_to_timestamp, delete_marker_error, full_control_grant,
+    json_to_metadata, json_to_tag_set, metadata_to_json, tagging_header_to_json, tags_to_json,
+    verify_checksums,
 };
 use super::repo::{ObjectWrite, Repository};
 use super::types::{Metadata, MetadataItem};
@@ -445,6 +446,17 @@ impl<B: Backend> TeleS3<B> {
         &self,
         req: S3Request<CopyObjectInput>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
+        if let Some(directive) = req.input.metadata_directive.as_ref()
+            && !matches!(directive.as_str(), "COPY" | "REPLACE")
+        {
+            return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+        }
+        if let Some(directive) = req.input.tagging_directive.as_ref()
+            && !matches!(directive.as_str(), "COPY" | "REPLACE")
+        {
+            return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+        }
+
         let (src_bucket, src_key, src_version_id) = match &req.input.copy_source {
             CopySource::Bucket {
                 bucket,
@@ -457,6 +469,7 @@ impl<B: Backend> TeleS3<B> {
             }
         };
 
+        self.repo.get_bucket(src_bucket).await?;
         let model = if let Some(vid) = src_version_id {
             self.repo
                 .get_object_version(src_bucket, src_key, vid)
@@ -466,8 +479,15 @@ impl<B: Backend> TeleS3<B> {
         };
 
         if model.is_delete_marker {
-            return Err(S3Error::new(S3ErrorCode::NoSuchKey));
+            return Err(S3Error::new(S3ErrorCode::InvalidRequest));
         }
+        check_copy_source_conditions(
+            &model,
+            req.input.copy_source_if_match.as_ref(),
+            req.input.copy_source_if_none_match.as_ref(),
+            req.input.copy_source_if_modified_since.as_ref(),
+            req.input.copy_source_if_unmodified_since.as_ref(),
+        )?;
 
         let metadata: Metadata =
             serde_json::from_value(model.content).map_err(S3Error::internal_error)?;
@@ -3950,7 +3970,99 @@ mod tests {
             .copy_object_inner(req)
             .await
             .expect_err("a delete marker has no bytes to copy");
-        assert_eq!(*err.code(), S3ErrorCode::NoSuchKey);
+        assert_eq!(*err.code(), S3ErrorCode::InvalidRequest);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn copy_checks_source_conditions_and_validates_directives() {
+        let svc = spacious_service().await;
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        svc.put_object_inner(put_body_req("b", "src", Some(3), b"abc".to_vec()))
+            .await
+            .expect("put source");
+        let source = svc.repo.get_object("b", "src").await.expect("source row");
+        let before = chrono_to_timestamp(source.last_modified - chrono::Duration::seconds(1));
+        let after = chrono_to_timestamp(source.last_modified + chrono::Duration::seconds(1));
+        let matching =
+            s3s::dto::ETagCondition::ETag(ETag::Strong(source.etag.clone().expect("source etag")));
+        let other = s3s::dto::ETagCondition::ETag(ETag::Strong("other".into()));
+
+        let mut mismatched = copy_req("b", "dst", "src");
+        mismatched.input.copy_source_if_match = Some(other);
+        let err = svc
+            .copy_object_inner(mismatched)
+            .await
+            .expect_err("If-Match mismatch must fail");
+        assert_eq!(*err.code(), S3ErrorCode::PreconditionFailed);
+
+        let mut none_match = copy_req("b", "dst", "src");
+        none_match.input.copy_source_if_none_match = Some(matching.clone());
+        let err = svc
+            .copy_object_inner(none_match)
+            .await
+            .expect_err("If-None-Match match must fail");
+        assert_eq!(*err.code(), S3ErrorCode::PreconditionFailed);
+
+        let mut unmodified = copy_req("b", "dst", "src");
+        unmodified.input.copy_source_if_unmodified_since = Some(before.clone());
+        let err = svc
+            .copy_object_inner(unmodified)
+            .await
+            .expect_err("If-Unmodified-Since before source must fail");
+        assert_eq!(*err.code(), S3ErrorCode::PreconditionFailed);
+
+        let mut modified = copy_req("b", "dst", "src");
+        modified.input.copy_source_if_modified_since = Some(after.clone());
+        let err = svc
+            .copy_object_inner(modified)
+            .await
+            .expect_err("If-Modified-Since after source must fail");
+        assert_eq!(*err.code(), S3ErrorCode::PreconditionFailed);
+        assert!(svc.repo.get_object("b", "dst").await.is_err());
+
+        let mut invalid_metadata = copy_req("b", "dst", "src");
+        invalid_metadata.input.metadata_directive =
+            Some(s3s::dto::MetadataDirective::from("BOGUS".to_string()));
+        let err = svc
+            .copy_object_inner(invalid_metadata)
+            .await
+            .expect_err("invalid MetadataDirective must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+
+        let mut invalid_tagging = copy_req("b", "dst", "src");
+        invalid_tagging.input.tagging_directive =
+            Some(s3s::dto::TaggingDirective::from("BOGUS".to_string()));
+        let err = svc
+            .copy_object_inner(invalid_tagging)
+            .await
+            .expect_err("invalid TaggingDirective must fail");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+
+        let missing_source = CopySource::Bucket {
+            bucket: "missing".into(),
+            key: "src".into(),
+            version_id: None,
+        };
+        let mut req = copy_req("b", "dst", "src");
+        req.input.copy_source = missing_source;
+        let err = svc
+            .copy_object_inner(req)
+            .await
+            .expect_err("missing source bucket must fail");
+        assert_eq!(*err.code(), S3ErrorCode::NoSuchBucket);
+
+        let mut passing = copy_req("b", "dst", "src");
+        passing.input.copy_source_if_match = Some(matching);
+        passing.input.copy_source_if_modified_since = Some(before);
+        passing.input.copy_source_if_unmodified_since = Some(after);
+        svc.copy_object_inner(passing)
+            .await
+            .expect("matching source conditions must copy");
+        assert!(svc.repo.get_object("b", "dst").await.is_ok());
     }
 
     #[tokio::test]
