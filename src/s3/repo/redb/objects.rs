@@ -620,7 +620,7 @@ impl Repository {
         &self,
         bucket: &str,
         prefix: Option<String>,
-        _delimiter: Option<String>,
+        delimiter: Option<String>,
         key_marker: Option<String>,
         version_id_marker: Option<String>,
         max_keys: Option<i32>,
@@ -646,6 +646,12 @@ impl Repository {
                     }
                     _ => None,
                 };
+                let marker_prefix = match (key_marker.as_deref(), delimiter.as_deref()) {
+                    (Some(marker), Some(delimiter)) => {
+                        common_prefix_for(marker, prefix.as_deref().unwrap_or_default(), delimiter)
+                    }
+                    _ => None,
+                };
 
                 let start = key_marker
                     .as_deref()
@@ -653,6 +659,7 @@ impl Repository {
                     .unwrap_or_default();
 
                 let mut page = Vec::new();
+                let mut rolled: HashSet<String> = HashSet::new();
 
                 for entry in versions
                     .range((
@@ -675,13 +682,26 @@ impl Repository {
                         break;
                     }
 
+                    let common_prefix = delimiter.as_deref().and_then(|delimiter| {
+                        common_prefix_for(key, prefix.as_deref().unwrap_or_default(), delimiter)
+                    });
+                    if let Some(common) = &common_prefix
+                        && marker_prefix.as_deref() == Some(common.as_str())
+                    {
+                        continue;
+                    }
+
                     if let Some(key_marker) = key_marker.as_deref()
                         && key == key_marker
                     {
-                        let Some((cursor_at, _)) = &cursor_at else {
+                        let Some((cursor_at, cursor_version_id)) = &cursor_at else {
                             continue;
                         };
-                        if inverted <= inverted_timestamp(*cursor_at) {
+                        let cursor_inverted = inverted_timestamp(*cursor_at);
+                        if inverted < cursor_inverted
+                            || (inverted == cursor_inverted
+                                && version_id <= cursor_version_id.as_str())
+                        {
                             continue;
                         }
                     }
@@ -689,6 +709,11 @@ impl Repository {
                     let Some(row) = object_row(&objects, &bucket, key, version_id).store()? else {
                         continue;
                     };
+                    if let Some(common) = common_prefix
+                        && !rolled.insert(common)
+                    {
+                        continue;
+                    }
                     page.push(ObjectVersionRow {
                         id: row.id,
                         version_id: row.version_id,
@@ -715,6 +740,53 @@ impl Repository {
                 }
 
                 Ok((versions, delete_markers))
+            })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_version_last_modified_for_test(
+        &self,
+        bucket: String,
+        key: String,
+        version_id: String,
+        at: DateTime<Utc>,
+    ) -> S3Result<()> {
+        self.store
+            .run(move |db| {
+                let txn = db.begin_write().store()?;
+                let mut row = {
+                    let objects = txn.open_table(OBJECTS).store()?;
+                    object_row(&objects, &bucket, &key, &version_id)
+                        .store()?
+                        .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey))?
+                };
+                {
+                    let mut versions = txn.open_table(VERSIONS).store()?;
+                    versions.remove(version_key(&row)).store()?;
+                }
+                row.last_modified = at;
+                {
+                    let mut objects = txn.open_table(OBJECTS).store()?;
+                    let bytes = encode(&row).store()?;
+                    objects
+                        .insert(
+                            (
+                                row.bucket_id.as_str(),
+                                row.id.as_str(),
+                                row.version_id.as_str(),
+                            ),
+                            bytes.as_slice(),
+                        )
+                        .store()?;
+                }
+                {
+                    let mut versions = txn.open_table(VERSIONS).store()?;
+                    versions.insert(version_key(&row), &()).store()?;
+                }
+                txn.commit().store()?;
+
+                Ok(())
             })
             .await
     }

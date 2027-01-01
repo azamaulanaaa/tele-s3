@@ -225,6 +225,128 @@ async fn objects_and_listings_match_across_backends() {
 }
 
 #[tokio::test]
+async fn version_marker_same_timestamp_tiebreak_matches_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        for etag in ["e1", "e2"] {
+            repo.cas_put_object("b".into(), "k".into(), write(etag), PutCondition::None)
+                .await
+                .expect("put version");
+        }
+        let (versions, _) = repo
+            .list_object_versions("b", None, None, None, None, Some(10))
+            .await
+            .expect("list versions");
+        assert_eq!(versions.len(), 2, "{name}");
+        let shared_time = Utc::now();
+        for row in &versions {
+            repo.set_version_last_modified_for_test("b", "k", &row.version_id, shared_time)
+                .await
+                .expect("set shared timestamp");
+        }
+        let mut ids: Vec<String> = versions.iter().map(|row| row.version_id.clone()).collect();
+        ids.sort();
+        let first = ids[0].clone();
+        let second = ids[1].clone();
+
+        let (after, _) = repo
+            .list_object_versions(
+                "b",
+                None,
+                None,
+                Some("k".into()),
+                Some(first.clone()),
+                Some(10),
+            )
+            .await
+            .expect("resume with version marker");
+        assert_eq!(after.len(), 1, "{name}");
+        assert_eq!(
+            after[0].version_id, second,
+            "{name}: equal timestamps must compare version ids"
+        );
+
+        let (none, _) = repo
+            .list_object_versions(
+                "b",
+                None,
+                None,
+                Some("k".into()),
+                Some(second.clone()),
+                Some(10),
+            )
+            .await
+            .expect("resume past last version");
+        assert!(
+            none.is_empty(),
+            "{name}: no version follows the last sibling"
+        );
+    }
+}
+
+#[tokio::test]
+async fn version_delimiter_paging_matches_across_backends() {
+    for (name, repo) in backends().await {
+        repo.create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        repo.put_bucket_versioning("b", Some("Enabled".into()))
+            .await
+            .expect("enable versioning");
+        for (key, etag) in [("a/1", "e1"), ("a/1", "e2"), ("a/2", "e3"), ("b", "e4")] {
+            repo.cas_put_object("b".into(), key.into(), write(etag), PutCondition::None)
+                .await
+                .expect("put version");
+        }
+
+        let (versions, markers) = repo
+            .list_object_versions("b", None, Some("/".into()), None, None, Some(2))
+            .await
+            .expect("logical page");
+        assert!(
+            markers.is_empty(),
+            "{name}: no delete markers in this fixture"
+        );
+        assert_eq!(
+            versions
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a/1", "b"],
+            "{name}: max-keys counts logical entries"
+        );
+
+        let (page1, _) = repo
+            .list_object_versions("b", None, Some("/".into()), None, None, Some(1))
+            .await
+            .expect("page 1");
+        assert_eq!(page1.len(), 1, "{name}");
+        assert_eq!(page1[0].id, "a/1", "{name}");
+        let (page2, _) = repo
+            .list_object_versions(
+                "b",
+                None,
+                Some("/".into()),
+                Some(page1[0].id.clone()),
+                Some(page1[0].version_id.clone()),
+                Some(1),
+            )
+            .await
+            .expect("page 2");
+        assert_eq!(
+            page2.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["b"],
+            "{name}: a marker inside a prefix group skips the rest of the group"
+        );
+    }
+}
+
+#[tokio::test]
 async fn prefix_unicode_keys_match_across_backends() {
     for (name, repo) in backends().await {
         repo.create_bucket("b".into(), None)

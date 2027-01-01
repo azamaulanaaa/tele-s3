@@ -1178,6 +1178,7 @@ impl<B: Backend> TeleS3<B> {
         combined.sort_by(|a, b| {
             a.id.cmp(&b.id)
                 .then_with(|| b.last_modified.cmp(&a.last_modified))
+                .then_with(|| a.version_id.cmp(&b.version_id))
         });
 
         let is_truncated = limit > 0 && combined.len() > limit;
@@ -2485,7 +2486,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::expect_used)]
-    async fn delimiter_rollup_is_unaffected_by_page_bounding() {
+    async fn delimiter_rollup_counts_logical_entries_before_truncation() {
         let svc = test_service().await;
         seed_versions(&svc, &["a/1", "a/2", "b/1"]).await;
 
@@ -2495,26 +2496,22 @@ mod tests {
         assert_eq!(whole.keys, [] as [std::string::String; 0]);
         assert_eq!(whole.is_truncated, Some(false));
 
-        // Paged below the result set: same rollup, split across pages by the
-        // handler's existing fold. The `CommonPrefix` entries per page are
-        // pinned to the current page-bounded behaviour.
+        // Paged below the result set: each prefix counts as one entry and
+        // appears once across the walk.
         let paged = walk_versions(&svc, 1, Some("/")).await;
         assert_eq!(
             paged.len(),
-            3,
-            "three keys must take three pages: {paged:?}"
+            2,
+            "two logical entries must take two pages: {paged:?}"
         );
         assert_eq!(paged[0].prefixes, ["a/"]);
-        assert_eq!(paged[1].prefixes, ["a/"]);
-        assert_eq!(paged[2].prefixes, ["b/"]);
-        assert_eq!(paged[2].is_truncated, Some(false));
-        for page in &paged[..2] {
-            assert_eq!(page.is_truncated, Some(true), "{page:?}");
-            assert!(page.next_key_marker.is_some(), "{page:?}");
-            assert!(page.next_version_id_marker.is_some(), "{page:?}");
-        }
-        assert_eq!(paged[2].next_key_marker, None);
-        assert_eq!(paged[2].next_version_id_marker, None);
+        assert_eq!(paged[1].prefixes, ["b/"]);
+        assert_eq!(paged[1].is_truncated, Some(false));
+        assert_eq!(paged[0].is_truncated, Some(true));
+        assert!(paged[0].next_key_marker.is_some());
+        assert!(paged[0].next_version_id_marker.is_some());
+        assert_eq!(paged[1].next_key_marker, None);
+        assert_eq!(paged[1].next_version_id_marker, None);
 
         // Flat (no delimiter) walk: every key exactly once, in order.
         let flat = walk_versions(&svc, 1, None).await;
@@ -2526,6 +2523,46 @@ mod tests {
             flat.iter().all(|p| p.prefixes.is_empty()),
             "no delimiter must mean no rollup: {flat:?}"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn version_delimiter_max_keys_counts_logical_entries() {
+        let svc = test_service().await;
+        seed_versions(&svc, &["a/1", "a/2", "b"]).await;
+        svc.repo
+            .cas_put_object(
+                "b".into(),
+                "a/1".into(),
+                super::super::repo::ObjectWrite {
+                    size: 1,
+                    content_type: None,
+                    etag: Some("etag-a/1-second".into()),
+                    content: serde_json::json!({"item": []}),
+                    user_metadata: serde_json::json!({}),
+                    checksums: serde_json::json!({}),
+                    tags: serde_json::json!([]),
+                },
+                super::super::repo::PutCondition::None,
+            )
+            .await
+            .expect("seed second version");
+
+        let page = versions_page(&svc, 2, Some("/"), None, None).await;
+        assert_eq!(page.prefixes, ["a/"]);
+        assert_eq!(page.keys, ["b"]);
+        assert_eq!(page.is_truncated, Some(false));
+        assert_eq!(page.next_key_marker, None);
+        assert_eq!(page.next_version_id_marker, None);
+
+        let pages = walk_versions(&svc, 1, Some("/")).await;
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        assert_eq!(pages[0].prefixes, ["a/"]);
+        assert!(pages[0].keys.is_empty());
+        assert_eq!(pages[0].is_truncated, Some(true));
+        assert_eq!(pages[1].prefixes, [] as [std::string::String; 0]);
+        assert_eq!(pages[1].keys, ["b"]);
+        assert_eq!(pages[1].is_truncated, Some(false));
     }
 
     #[tokio::test]

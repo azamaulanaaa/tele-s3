@@ -435,6 +435,32 @@ impl Repository {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn set_version_last_modified_for_test(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+        at: DateTime<Utc>,
+    ) -> S3Result<()> {
+        match self {
+            Self::Redb(repo) => {
+                repo.set_version_last_modified_for_test(
+                    bucket.to_owned(),
+                    key.to_owned(),
+                    version_id.to_owned(),
+                    at,
+                )
+                .await
+            }
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Self::Sql(repo) => {
+                repo.set_version_last_modified_for_test(bucket, key, version_id, at)
+                    .await
+            }
+        }
+    }
+
     pub(crate) async fn register_new_blob(&self, id: String, size: u64) -> S3Result<()> {
         match self {
             Self::Redb(repo) => repo.register_new_blob(id, size).await,

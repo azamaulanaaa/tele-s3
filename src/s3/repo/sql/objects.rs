@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use s3s::{S3Error, S3ErrorCode, S3Result};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseTransaction, EntityTrait, ExprTrait, QueryFilter, QueryOrder,
@@ -946,26 +948,54 @@ impl Repository {
         bucket: &str,
         prefix: Option<&str>,
         key_marker: Option<&str>,
-        version_cursor: Option<(String, chrono::DateTime<chrono::Utc>)>,
+        version_cursor: Option<(String, chrono::DateTime<chrono::Utc>, String)>,
+        batch_cursor: Option<(String, chrono::DateTime<chrono::Utc>, String)>,
         limit: u64,
     ) -> sea_orm::Select<entity::object::Entity> {
         entity::object::Entity::find()
             .filter(entity::object::Column::BucketId.eq(bucket))
             // "Strictly after the cursor": rows past the marker key, plus the
-            // marker key's own versions older than the cursor version.
+            // marker key's own later versions in version-listing order.
             .filter(match version_cursor {
-                Some((km, marker_modified)) => Condition::any()
+                Some((km, marker_modified, marker_version)) => Condition::any()
                     .add(entity::object::Column::Id.gt(km.clone()))
                     .add(
-                        Condition::all()
-                            .add(entity::object::Column::Id.eq(km))
-                            .add(entity::object::Column::LastModified.lt(marker_modified)),
+                        Condition::all().add(entity::object::Column::Id.eq(km)).add(
+                            Condition::any()
+                                .add(entity::object::Column::LastModified.lt(marker_modified))
+                                .add(
+                                    Condition::all()
+                                        .add(
+                                            entity::object::Column::LastModified
+                                                .eq(marker_modified),
+                                        )
+                                        .add(entity::object::Column::VersionId.gt(marker_version)),
+                                ),
+                        ),
                     )
                     .into_condition(),
                 None => key_marker.map_or_else(
                     || Condition::all().into_condition(),
                     |km| entity::object::Column::Id.gt(km).into_condition(),
                 ),
+            })
+            // Internal batch cursor uses the complete row order.
+            .filter(match batch_cursor {
+                Some((id, last_modified, version_id)) => Condition::any()
+                    .add(entity::object::Column::Id.gt(id.clone()))
+                    .add(
+                        Condition::all()
+                            .add(entity::object::Column::Id.eq(id.clone()))
+                            .add(entity::object::Column::LastModified.lt(last_modified)),
+                    )
+                    .add(
+                        Condition::all()
+                            .add(entity::object::Column::Id.eq(id))
+                            .add(entity::object::Column::LastModified.eq(last_modified))
+                            .add(entity::object::Column::VersionId.gt(version_id)),
+                    )
+                    .into_condition(),
+                None => Condition::all().into_condition(),
             })
             .order_by_asc(entity::object::Column::Id)
             .order_by_desc(entity::object::Column::LastModified)
@@ -985,11 +1015,13 @@ impl Repository {
         &self,
         bucket: &str,
         prefix: Option<String>,
-        _delimiter: Option<String>,
+        delimiter: Option<String>,
         key_marker: Option<String>,
         version_id_marker: Option<String>,
         max_keys: Option<i32>,
     ) -> S3Result<(Vec<ObjectVersionRow>, Vec<ObjectVersionRow>)> {
+        const RAW_BATCH: u64 = 512;
+
         let limit = usize::try_from(max_keys.unwrap_or(MAX_KEYS_CEILING))
             .map_err(|_| S3Error::new(S3ErrorCode::InvalidArgument))?;
         if limit == 0 {
@@ -1010,39 +1042,80 @@ impl Repository {
                     .one(&self.db)
                     .await
                     .map_err(S3Error::internal_error)?;
-                cursor_at.map(|(last_modified,)| (km.to_owned(), last_modified))
+                cursor_at.map(|(last_modified,)| (km.to_owned(), last_modified, vid.to_owned()))
+            }
+            _ => None,
+        };
+        let marker_prefix = match (key_marker.as_deref(), delimiter.as_deref()) {
+            (Some(marker), Some(delimiter)) => {
+                common_prefix_for(marker, prefix.as_deref().unwrap_or_default(), delimiter)
             }
             _ => None,
         };
 
-        let query = Self::object_versions_page_query(
-            bucket,
-            prefix.as_deref(),
-            key_marker.as_deref(),
-            version_cursor,
-            limit as u64,
-        );
+        let mut rows = Vec::new();
+        let mut rolled = HashSet::new();
+        let mut batch_cursor: Option<(String, chrono::DateTime<chrono::Utc>, String)> = None;
+        loop {
+            let query = Self::object_versions_page_query(
+                bucket,
+                prefix.as_deref(),
+                key_marker.as_deref(),
+                version_cursor.clone(),
+                batch_cursor.clone(),
+                RAW_BATCH,
+            );
 
-        let page = query
-            .select_only()
-            .columns(OBJECT_VERSION_COLUMNS)
-            .into_model::<SqlObjectVersionRow>()
-            .all(&self.db)
-            .await
-            .map_err(S3Error::internal_error)?;
+            let page = query
+                .select_only()
+                .columns(OBJECT_VERSION_COLUMNS)
+                .into_model::<SqlObjectVersionRow>()
+                .all(&self.db)
+                .await
+                .map_err(S3Error::internal_error)?;
+            let page_len = page.len();
+            let mut last_cursor = None;
+
+            for row in page {
+                last_cursor = Some((row.id.clone(), row.last_modified, row.version_id.clone()));
+                let row = ObjectVersionRow {
+                    id: row.id,
+                    version_id: row.version_id,
+                    is_latest: row.is_latest,
+                    is_delete_marker: row.is_delete_marker,
+                    size: super::stored_size(row.size)?,
+                    last_modified: row.last_modified,
+                    etag: row.etag,
+                };
+                if let Some(delimiter) = delimiter.as_deref()
+                    && let Some(common) =
+                        common_prefix_for(&row.id, prefix.as_deref().unwrap_or_default(), delimiter)
+                {
+                    if marker_prefix.as_deref() == Some(common.as_str()) {
+                        continue;
+                    }
+                    if !rolled.insert(common) {
+                        continue;
+                    }
+                }
+                rows.push(row);
+                if rows.len() >= limit {
+                    break;
+                }
+            }
+
+            if rows.len() >= limit || page_len < RAW_BATCH as usize {
+                break;
+            }
+            batch_cursor = last_cursor;
+            if batch_cursor.is_none() {
+                break;
+            }
+        }
 
         let mut versions = Vec::new();
         let mut delete_markers = Vec::new();
-        for row in page {
-            let row = ObjectVersionRow {
-                id: row.id,
-                version_id: row.version_id,
-                is_latest: row.is_latest,
-                is_delete_marker: row.is_delete_marker,
-                size: super::stored_size(row.size)?,
-                last_modified: row.last_modified,
-                etag: row.etag,
-            };
+        for row in rows {
             if row.is_delete_marker {
                 delete_markers.push(row);
             } else {
@@ -1051,5 +1124,25 @@ impl Repository {
         }
 
         Ok((versions, delete_markers))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_version_last_modified_for_test(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> S3Result<()> {
+        entity::object::Entity::update_many()
+            .col_expr(entity::object::Column::LastModified, Expr::value(at))
+            .filter(entity::object::Column::BucketId.eq(bucket))
+            .filter(entity::object::Column::Id.eq(key))
+            .filter(entity::object::Column::VersionId.eq(version_id))
+            .exec(&self.db)
+            .await
+            .map_err(S3Error::internal_error)?;
+
+        Ok(())
     }
 }
