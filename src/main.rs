@@ -3,7 +3,12 @@ use std::{sync::Arc, time::Duration};
 
 use clap::Parser;
 use s3s::{auth::SimpleAuth, service::S3ServiceBuilder};
-use tokio::{net::TcpListener, signal, sync::Semaphore};
+use tokio::{
+    net::TcpListener,
+    signal,
+    sync::{Semaphore, watch},
+    task::JoinSet,
+};
 
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
@@ -641,6 +646,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(port = config.listen_port, "listening for S3 connections");
 
     let connection_limiter = ConnectionLimiter::new(max_concurrent_connections);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut connections = JoinSet::new();
 
     loop {
         tokio::select! {
@@ -650,11 +657,23 @@ async fn main() -> anyhow::Result<()> {
                         if let Ok(permit) = connection_limiter.try_acquire() {
                             let io = TokioIo::new(stream);
                             let svc = s3_service.clone();
+                            let mut shutdown = shutdown_rx.clone();
 
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let _permit = permit;
                                 let builder = Builder::new(TokioExecutor::new());
-                                if let Err(err) = builder.serve_connection(io, svc).await {
+                                // Graceful shutdown closes idle keep-alive
+                                // connections and lets active requests finish.
+                                let connection = builder.serve_connection(io, svc);
+                                let mut connection = std::pin::pin!(connection);
+                                let result = tokio::select! {
+                                    result = connection.as_mut() => result,
+                                    _ = shutdown.changed() => {
+                                        connection.as_mut().graceful_shutdown();
+                                        connection.as_mut().await
+                                    }
+                                };
+                                if let Err(err) = result {
                                     tracing::error!(
                                         error.type = "serve_connection",
                                         error.message = %err,
@@ -667,7 +686,7 @@ async fn main() -> anyhow::Result<()> {
                             // write runs in its own task, so a client that
                             // does not read cannot stall the accept loop.
                             let mut stream = stream;
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 use tokio::io::AsyncWriteExt;
                                 let _ = stream.write_all(SERVICE_UNAVAILABLE_RESPONSE).await;
                                 let _ = stream.shutdown().await;
@@ -683,12 +702,42 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            _ = signal::ctrl_c() => {
-                tracing::info!("shutdown signal received, starting graceful exit");
+            result = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(err)) = result {
+                    tracing::warn!(
+                        error.type = "connection_join",
+                        error.message = %err,
+                        "connection task did not finish cleanly"
+                    );
+                }
+            }
+            signal = shutdown_signal() => {
+                match signal {
+                    Ok(()) => tracing::info!(
+                        "shutdown signal received, draining in-flight connections"
+                    ),
+                    Err(err) => tracing::error!(
+                        error.type = "shutdown_signal",
+                        error.message = %err,
+                        "could not listen for shutdown signals"
+                    ),
+                }
                 break;
             }
         }
     }
+
+    let _ = shutdown_tx.send(true);
+    while let Some(result) = connections.join_next().await {
+        if let Err(err) = result {
+            tracing::warn!(
+                error.type = "connection_join",
+                error.message = %err,
+                "connection task did not finish cleanly"
+            );
+        }
+    }
+
     tracing::info!("shutting down services");
 
     // Before the closing log lines, not after: the spans those lines open are
@@ -700,6 +749,27 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("exited gracefully");
 
     Ok(())
+}
+
+/// Wait for a process shutdown signal.
+///
+/// On Unix the code listens for both Ctrl-C and SIGTERM. Other platforms
+/// listen for Ctrl-C only.
+#[cfg(unix)]
+async fn shutdown_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+/// Wait for a process shutdown signal on non-Unix platforms.
+#[cfg(not(unix))]
+async fn shutdown_signal() -> std::io::Result<()> {
+    signal::ctrl_c().await
 }
 
 #[cfg(test)]
