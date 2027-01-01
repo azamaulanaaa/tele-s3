@@ -264,6 +264,39 @@ fn validate_multipart_part_sizes(parts: &[(i32, u64)]) -> S3Result<()> {
 }
 
 impl<B: Backend> TeleS3<B> {
+    /// Clean a rejected UploadPart blob without replacing the request error.
+    ///
+    /// The intent stays pending until cleanup succeeds. The reconciler can
+    /// retry an unconfirmed publish.
+    async fn cleanup_rejected_part_blob(&self, id: String, publish_id: &str) {
+        let settled = match self.release_blobs_reporting(vec![id]).await {
+            Ok(failed) => failed.is_empty(),
+            Err(err) => {
+                self.mark_blob_cleanup_pending();
+                tracing::warn!(
+                    operation = "upload_part",
+                    error.type = "blob_cleanup",
+                    error.message = %err,
+                    "part blob cleanup failed. The reconciler will retry it"
+                );
+                false
+            }
+        };
+        if settled
+            && let Err(clear_err) = self
+                .repo
+                .clear_publish_intents(&[publish_id.to_string()])
+                .await
+        {
+            tracing::warn!(
+                operation = "upload_part",
+                error.type = "clear_publish_intent",
+                error.message = %clear_err,
+                "could not clear a settled publish intent"
+            );
+        }
+    }
+
     #[instrument(skip(self), err)]
     pub(crate) async fn create_multipart_upload_inner(
         &self,
@@ -426,8 +459,19 @@ impl<B: Backend> TeleS3<B> {
             // The backend blob was written but its bookkeeping row never
             // landed; drop the bytes so they do not leak, then propagate
             // the original error.
-            let _ = self.release_blobs(vec![id.clone()]).await;
-            let _ = self.discard_backend_blobs(vec![id]).await;
+            if self.discard_backend_blobs(vec![id]).await
+                && let Err(clear_err) = self
+                    .repo
+                    .clear_publish_intents(std::slice::from_ref(&publish_id))
+                    .await
+            {
+                tracing::warn!(
+                    operation = "upload_part",
+                    error.type = "clear_publish_intent",
+                    error.message = %clear_err,
+                    "could not clear a settled publish intent"
+                );
+            }
             return Err(e);
         }
 
@@ -441,10 +485,7 @@ impl<B: Backend> TeleS3<B> {
             &computed_sha256,
             &expected_checksums,
         ) {
-            self.release_blobs(vec![id]).await?;
-            let _ = self
-                .repo
-                .clear_publish_intents(std::slice::from_ref(&publish_id))
+            self.cleanup_rejected_part_blob(id.clone(), &publish_id)
                 .await;
             return Err(e);
         }
@@ -452,19 +493,13 @@ impl<B: Backend> TeleS3<B> {
         if let Some(expected) = req.input.content_md5 {
             let Ok(expected_digest) = base64::prelude::BASE64_STANDARD.decode(expected.trim())
             else {
-                self.release_blobs(vec![id]).await?;
-                let _ = self
-                    .repo
-                    .clear_publish_intents(std::slice::from_ref(&publish_id))
+                self.cleanup_rejected_part_blob(id.clone(), &publish_id)
                     .await;
                 return Err(S3Error::new(S3ErrorCode::InvalidDigest));
             };
 
             if expected_digest[..] != hash_md5[..] {
-                self.release_blobs(vec![id]).await?;
-                let _ = self
-                    .repo
-                    .clear_publish_intents(std::slice::from_ref(&publish_id))
+                self.cleanup_rejected_part_blob(id.clone(), &publish_id)
                     .await;
                 return Err(S3Error::new(S3ErrorCode::BadDigest));
             }
@@ -1251,6 +1286,67 @@ mod tests {
                 return Err(BackendError::Other("delete refused".into()));
             }
             self.inner.delete(key).await
+        }
+
+        async fn reclaim_publish(
+            &self,
+            publish_id: String,
+        ) -> Result<ReclaimOutcome, BackendError> {
+            self.inner.reclaim_publish(publish_id).await
+        }
+    }
+
+    struct FixedPartId {
+        inner: Memory<2, 1>,
+        fail_delete: AtomicBool,
+        delete_called: AtomicBool,
+    }
+
+    impl FixedPartId {
+        fn new() -> Self {
+            Self {
+                inner: Memory::default(),
+                fail_delete: AtomicBool::new(false),
+                delete_called: AtomicBool::new(false),
+            }
+        }
+
+        fn fail_deletes(&self, fail: bool) {
+            self.fail_delete.store(fail, Ordering::SeqCst);
+        }
+
+        fn delete_called(&self) -> bool {
+            self.delete_called.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for FixedPartId {
+        async fn write(
+            &self,
+            publish_id: String,
+            size: u64,
+            reader: BoxedAsyncReader,
+        ) -> Result<String, BackendError> {
+            let _ = self.inner.write(publish_id, size, reader).await?;
+            Ok("fixed-part".into())
+        }
+
+        async fn read(
+            &self,
+            key: String,
+            offset: u64,
+            limit: Option<u64>,
+        ) -> Result<ReadOutcome, BackendError> {
+            self.inner.read(key, offset, limit).await
+        }
+
+        async fn delete(&self, _key: String) -> Result<(), BackendError> {
+            self.delete_called.store(true, Ordering::SeqCst);
+            if self.fail_delete.load(Ordering::SeqCst) {
+                return Err(BackendError::Other("delete refused".into()));
+            }
+            Ok(())
         }
 
         async fn reclaim_publish(
@@ -2226,6 +2322,85 @@ mod tests {
             .await
             .expect_err("an undecodable crc32 must be rejected");
         assert_eq!(*err.code(), S3ErrorCode::InvalidDigest);
+        assert!(blob_rows(&svc).await.is_empty());
+        assert!(intents(&svc).await.is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn upload_part_checksum_failure_keeps_pending_intent_when_delete_fails() {
+        let (svc, upload_id) = failing_service_with_upload().await;
+        svc.backend.fail_deletes(true);
+
+        let err = svc
+            .upload_part_inner(upload_part_with_crc32_req(&upload_id, "AAAAAA=="))
+            .await
+            .expect_err("a mismatching crc32 must stay BadDigest");
+        assert_eq!(*err.code(), S3ErrorCode::BadDigest);
+        let rows = intents(&svc).await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].resolved_at.is_none());
+        assert!(svc.has_pending_blob_cleanup());
+    }
+
+    async fn fixed_part_service_with_upload() -> (TeleS3<FixedPartId>, String) {
+        let store = MetadataStore::in_memory().expect("store");
+        let svc = TeleS3::init(FixedPartId::new(), store).await.expect("init");
+        svc.repo
+            .create_bucket("b".into(), None)
+            .await
+            .expect("create bucket");
+        let upload_id = "u1".to_string();
+        svc.repo
+            .upsert_multipart_upload_state(MultipartUploadStateUpdate {
+                bucket: "b".into(),
+                key: "k".into(),
+                upload_id: upload_id.clone(),
+                content_type: None,
+                user_metadata: serde_json::json!({}),
+                tags: serde_json::json!([]),
+                checksum_algorithm: None,
+                checksum_type: None,
+                content: serde_json::json!({}),
+            })
+            .await
+            .expect("create upload state");
+        (svc, upload_id)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn upload_part_register_failure_cleans_backend_and_intent() {
+        let (svc, upload_id) = fixed_part_service_with_upload().await;
+        svc.repo
+            .register_new_blob("fixed-part".into(), 1)
+            .await
+            .expect("preexisting blob row makes register fail");
+        let err = svc
+            .upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect_err("register failure must propagate");
+        assert_eq!(*err.code(), S3ErrorCode::InternalError);
+        assert!(svc.backend.delete_called());
+        assert!(intents(&svc).await.is_empty());
+        assert_eq!(blob_rows(&svc).await.len(), 1);
+
+        let (svc, upload_id) = fixed_part_service_with_upload().await;
+        svc.backend.fail_deletes(true);
+        svc.repo
+            .register_new_blob("fixed-part".into(), 1)
+            .await
+            .expect("preexisting blob row makes register fail");
+        let err = svc
+            .upload_part_inner(upload_one_byte_part_req(&upload_id))
+            .await
+            .expect_err("register failure with failed discard must propagate");
+        assert_eq!(*err.code(), S3ErrorCode::InternalError);
+        assert!(svc.backend.delete_called());
+        let rows = intents(&svc).await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].resolved_at.is_none());
+        assert_eq!(blob_rows(&svc).await.len(), 1);
     }
 
     #[tokio::test]
