@@ -211,12 +211,15 @@ impl Session for SqlSession {
                     .await?
             } else {
                 // Sentinel self-user id without a known identifier: find the
-                // cached self user via its subtype bit instead.
+                // cached self user via its subtype bit instead. The bit test
+                // must produce a boolean predicate on every SQL backend, and
+                // both operands use the column's small integer type.
                 entity::peer_info::Entity::find()
                     .filter(
                         entity::peer_info::Column::Subtype
                             .into_expr()
-                            .bit_and(PeerSubtype::UserSelf as i32),
+                            .bit_and(PeerSubtype::UserSelf as u8)
+                            .ne(0u8),
                     )
                     .one(&self.inner)
                     .await?
@@ -474,6 +477,31 @@ mod tests {
         assert_eq!(session.home_dc_id().expect("default dc"), DEFAULT_DC);
         session.set_home_dc_id(4).await.expect("set dc");
         assert_eq!(session.home_dc_id().expect("stored dc"), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn self_peer_lookup_uses_a_portable_bit_predicate() {
+        let session = session().await;
+        let self_id = PeerId::user_unchecked(42).bare_id_unchecked();
+        session
+            .cache_peer(&PeerInfo::User {
+                id: self_id,
+                auth: None,
+                bot: Some(false),
+                is_self: Some(true),
+            })
+            .await
+            .expect("cache self user");
+
+        let found = session
+            .peer(PeerId::self_user())
+            .await
+            .expect("query self peer")
+            .expect("cached self user");
+        match found {
+            PeerInfo::User { is_self, .. } => assert_eq!(is_self, Some(true)),
+            other => panic!("expected a user peer, got {other:?}"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
